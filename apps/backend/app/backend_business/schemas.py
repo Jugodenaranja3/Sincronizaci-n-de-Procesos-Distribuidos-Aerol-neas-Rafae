@@ -101,3 +101,49 @@ class TicketInfo(BaseModel):
 
     class Config:
         populate_by_name = True
+
+
+class PassengerCreate(BaseModel):
+    passport_number: str = Field(alias="passportNumber")
+    full_name: str = Field(alias="fullName")
+    email: Optional[str] = None
+
+    class Config:
+        populate_by_name = True
+
+
+class PassengerInfo(BaseModel):
+    id: UUID
+    passport_number: str = Field(alias="passportNumber")
+    full_name: str = Field(alias="fullName")
+    email: Optional[str] = None
+
+    class Config:
+        populate_by_name = True
+
+
+class RouteSegmentInfo(BaseModel):
+    origin_airport_code: str = Field(alias="originAirportCode")
+    destination_airport_code: str = Field(alias="destinationAirportCode")
+
+    class Config:
+        populate_by_name = True
+
+
+class RouteVariantInfo(BaseModel):
+    criterion: str
+    total_cost: int = Field(alias="totalCost")
+    total_time_minutes: int = Field(alias="totalTimeMinutes")
+    segments: List[RouteSegmentInfo]
+
+    class Config:
+        populate_by_name = True
+
+
+class OptimalRoutesInfo(BaseModel):
+    origin_airport_code: str = Field(alias="originAirportCode")
+    destination_airport_code: str = Field(alias="destinationAirportCode")
+    routes: List[RouteVariantInfo]
+
+    class Config:
+        populate_by_name = True

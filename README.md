@@ -1,32 +1,32 @@
-# Sistema distribuido � Aerol�neas Rafael Pab�n
+# Sistema distribuido  Aerolineas Rafael Pabon
 
 Backend **FastAPI** + **PostgreSQL 16** (dos instancias) + **MongoDB 7**, con frontend **React + Vite**.
 
-## Inicio r�pido
+## Inicio rapido
 
 1. `docker compose up -d`
-2. Copiar `.env.example` ? `.env`
+2. Copiar `.env.example` a `.env`
 3. Crear venv en `apps/backend`, instalar `requirements.txt`
 4. Ejecutar carga de datos unificada: `python scripts/data_load/load_all.py`
 5. `cd apps/backend && python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000`
 
-## Documentaci�n
+## Documentacion
 
-- Especificaci�n completa: `documentacion.md`
+- Especificacion completa: `documentacion.md`
 - Alcance Persona 1 y 2: `docs/trabajo-persona-1-y-2.md`
-- Ejecuci�n: `docs/runbook.md`
+- Ejecucion: `docs/runbook.md`
 - Configurables: `docs/configurables.md`
 
 ## Estructura principal
 
-- `apps/backend/app/backend_data` � datos y persistencia (P1)
-- `apps/backend/app/backend_business` � negocio y API p�blica (P2)
-- `apps/backend/app/sync_logic` � sync l�gica (P3)
-- `apps/backend/app/sync_runtime` � sync runtime (P4)
-- `apps/frontend` � UI
-- `config/` � `app_settings.py` (constantes oficiales)
-- `data/02 - Practica 3 Dataset Flights.csv` � vuelos (carga por defecto)
-- `data/input/` � matrices opcionales (coste/tiempo)
+- `apps/backend/app/backend_data`  datos y persistencia (P1)
+- `apps/backend/app/backend_business`  negocio y API publica (P2)
+- `apps/backend/app/sync_logic`  sync logica (P3)
+- `apps/backend/app/sync_runtime`  sync runtime (P4)
+- `apps/frontend`  UI
+- `config/`  `app_settings.py` (constantes oficiales)
+- `data/02 - Practica 3 Dataset Flights.csv` vuelos (carga por defecto)
+- `data/input/`  matrices opcionales (coste/tiempo)
 
 ## Conexiones a bases de datos (desarrollo)
 

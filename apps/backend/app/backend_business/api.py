@@ -13,19 +13,24 @@ from app.backend_business.schemas import (
     ErrorItem,
     FlightDetail,
     FlightSummary,
+    OptimalRoutesInfo,
+    PassengerCreate,
+    PassengerInfo,
     ReservationCreate,
     ReservationInfo,
     ResponseEnvelope,
     ResponseMeta,
+    RouteSegmentInfo,
+    RouteVariantInfo,
     SeatInfo,
     TicketInfo,
     TicketPurchaseCreate,
 )
-from app.backend_business.services import FlightService
+from app.backend_business.services import FlightService, RouteService
 from app.backend_data.database import get_session_factory
 from app.backend_data.models import Flight, Passenger, Reservation, Seat, Ticket
 from app.backend_data.time_utils import utc_now_ms
-from config.app_settings import API_V1_PREFIX
+from config.app_settings import API_V1_PREFIX, ROUTE_PRIMARY_CRITERION, ROUTE_SECONDARY_CRITERION
 
 
 router = APIRouter(prefix=API_V1_PREFIX, tags=["api-v1"])
@@ -144,6 +149,77 @@ def get_flight_seats(
 
     meta = ResponseMeta(total=len(items), page=None, pageSize=None)
     return ResponseEnvelope(success=True, message="Flight seats", data=items, meta=meta)
+
+
+@router.get(
+    "/routes/optimal",
+    response_model=ResponseEnvelope[OptimalRoutesInfo],
+)
+def get_optimal_routes(
+    origin: str = Query(..., description="Código IATA de aeropuerto origen"),
+    destination: str = Query(..., description="Código IATA de aeropuerto destino"),
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[OptimalRoutesInfo]:
+    """Calcular rutas óptimas entre dos aeropuertos.
+
+    Usa Dijkstra sobre la tabla RouteEdge y devuelve dos variantes
+    cuando sea posible: por menor costo y por menor tiempo.
+    """
+
+    service = RouteService(session)
+    result = service.compute_optimal_routes(origin, destination)
+    if result is None:
+        return ResponseEnvelope(
+            success=False,
+            message="No route found",
+            errors=[
+                ErrorItem(
+                    code="ROUTE_NOT_FOUND",
+                    message="No route exists between the given airports.",
+                )
+            ],
+        )
+
+    path_cost, path_time, by_pair = result
+
+    def build_variant(path: List[str], criterion: str) -> RouteVariantInfo:
+        segments: List[RouteSegmentInfo] = []
+        total_cost = 0
+        total_time = 0
+        for i in range(len(path) - 1):
+            o = path[i]
+            d = path[i + 1]
+            edge = by_pair.get((o, d))
+            if edge is None:
+                continue
+            segments.append(
+                RouteSegmentInfo(
+                    originAirportCode=o,
+                    destinationAirportCode=d,
+                )
+            )
+            total_cost += int(edge.economy_base_cost)
+            total_time += int(edge.duration_minutes or 0)
+        return RouteVariantInfo(
+            criterion=criterion,
+            totalCost=total_cost,
+            totalTimeMinutes=total_time,
+            segments=segments,
+        )
+
+    variants: List[RouteVariantInfo] = []
+    if path_cost:
+        variants.append(build_variant(path_cost, ROUTE_PRIMARY_CRITERION))
+    if path_time and path_time != path_cost:
+        variants.append(build_variant(path_time, ROUTE_SECONDARY_CRITERION))
+
+    info = OptimalRoutesInfo(
+        originAirportCode=origin.strip().upper(),
+        destinationAirportCode=destination.strip().upper(),
+        routes=variants,
+    )
+
+    return ResponseEnvelope(success=True, message="Optimal routes computed", data=info)
 
 
 @router.post(
@@ -345,6 +421,131 @@ def cancel_reservation(
     )
 
     return ResponseEnvelope(success=True, message="Reservation cancelled", data=info)
+
+
+@router.get(
+    "/passengers/by-passport",
+    response_model=ResponseEnvelope[PassengerInfo],
+)
+def get_passenger_by_passport(
+    passport_number: str = Query(..., alias="passportNumber"),
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[PassengerInfo]:
+    """Buscar pasajero por número de pasaporte."""
+
+    stmt: Select[tuple[Passenger]] = select(Passenger).where(Passenger.passport_number == passport_number)
+    passenger: Passenger | None = session.scalars(stmt).first()
+
+    if not passenger:
+        return ResponseEnvelope(
+            success=False,
+            message="Passenger not found",
+            errors=[ErrorItem(code="PASSENGER_NOT_FOUND", message="Passenger does not exist")],
+        )
+
+    info = PassengerInfo(
+        id=passenger.id,
+        passportNumber=passenger.passport_number,
+        fullName=passenger.full_name,
+        email=passenger.email,
+    )
+
+    return ResponseEnvelope(success=True, message="Passenger found", data=info)
+
+
+@router.post(
+    "/passengers",
+    response_model=ResponseEnvelope[PassengerInfo],
+)
+def create_or_get_passenger(
+    payload: PassengerCreate,
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[PassengerInfo]:
+    """Alta idempotente de pasajero por pasaporte.
+
+    Si el pasajero ya existe (mismo passportNumber), se devuelve el existente.
+    """
+
+    stmt: Select[tuple[Passenger]] = select(Passenger).where(
+        Passenger.passport_number == payload.passport_number
+    )
+    passenger: Passenger | None = session.scalars(stmt).first()
+
+    if passenger is None:
+        passenger = Passenger(
+            id=uuid4(),
+            passport_number=payload.passport_number,
+            full_name=payload.full_name,
+            email=payload.email,
+        )
+        session.add(passenger)
+        session.commit()
+        created = True
+    else:
+        created = False
+
+    info = PassengerInfo(
+        id=passenger.id,
+        passportNumber=passenger.passport_number,
+        fullName=passenger.full_name,
+        email=passenger.email,
+    )
+
+    msg = "Passenger created" if created else "Passenger already exists"
+    return ResponseEnvelope(success=True, message=msg, data=info)
+
+
+@router.get(
+    "/flights/{flight_id}/passengers",
+    response_model=ResponseEnvelope[list[PassengerInfo]],
+)
+def list_passengers_for_flight(
+    flight_id: UUID,
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[list[PassengerInfo]]:
+    """Listar pasajeros asociados a un vuelo.
+
+    Incluye pasajeros con reservas o tickets para ese vuelo (conjunto unión).
+    """
+
+    # Verificar que el vuelo exista
+    flight: Flight | None = session.get(Flight, flight_id)
+    if not flight:
+        raise HTTPException(status_code=404, detail="Flight not found")
+
+    # Pasajeros con reservas
+    r_stmt: Select[tuple[Passenger]] = (
+        select(Passenger)
+        .join(Reservation, Reservation.passenger_id == Passenger.id)
+        .where(Reservation.flight_id == flight_id)
+    )
+    passengers_from_res = list(session.scalars(r_stmt).all())
+
+    # Pasajeros con tickets
+    t_stmt: Select[tuple[Passenger]] = (
+        select(Passenger)
+        .join(Ticket, Ticket.passenger_id == Passenger.id)
+        .where(Ticket.flight_id == flight_id)
+    )
+    passengers_from_tickets = list(session.scalars(t_stmt).all())
+
+    # Unir por id
+    by_id: dict[UUID, Passenger] = {}
+    for p in passengers_from_res + passengers_from_tickets:
+        by_id[p.id] = p
+
+    items: list[PassengerInfo] = [
+        PassengerInfo(
+            id=p.id,
+            passportNumber=p.passport_number,
+            fullName=p.full_name,
+            email=p.email,
+        )
+        for p in by_id.values()
+    ]
+
+    meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+    return ResponseEnvelope(success=True, message="Flight passengers", data=items, meta=meta)
 
 
 @router.post(

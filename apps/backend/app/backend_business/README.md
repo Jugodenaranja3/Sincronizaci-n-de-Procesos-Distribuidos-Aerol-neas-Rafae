@@ -58,6 +58,27 @@ Ejemplos de llamadas principales:
 - Cancelar una reserva (libera el asiento si no hay ticket PAID):
 	- `POST http://127.0.0.1:8000/api/v1/reservations/{reservationId}/cancel`
 
+- Buscar pasajero por pasaporte:
+	- `GET http://127.0.0.1:8000/api/v1/passengers/by-passport?passportNumber=P1234567`
+
+- Crear/obtener pasajero (alta idempotente):
+	- `POST http://127.0.0.1:8000/api/v1/passengers`
+	- Body ejemplo:
+
+```json
+{
+  "passportNumber": "P1234567",
+  "fullName": "Nombre Apellido",
+  "email": "correo@example.com"
+}
+```
+
+- Listar pasajeros de un vuelo:
+	- `GET http://127.0.0.1:8000/api/v1/flights/{flightId}/passengers`
+
+- Rutas óptimas entre aeropuertos:
+	- `GET "http://127.0.0.1:8000/api/v1/routes/optimal?origin=ATL&destination=LAX"`
+
 En todos los casos la respuesta sigue el envelope:
 
 ```json
