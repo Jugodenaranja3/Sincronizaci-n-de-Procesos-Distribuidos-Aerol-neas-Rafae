@@ -1,0 +1,7 @@
+originAirportCode,destinationAirportCode,value
+MAD,BCN,320
+BCN,MAD,320
+MAD,SJO,1800
+SJO,MAD,1800
+BCN,SJO,1500
+SJO,BCN,1500

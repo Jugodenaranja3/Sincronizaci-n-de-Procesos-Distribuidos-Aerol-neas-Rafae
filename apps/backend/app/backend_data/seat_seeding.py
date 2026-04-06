@@ -1,0 +1,88 @@
+"""Generación inicial de asientos y reparto según configurables oficiales."""
+
+from __future__ import annotations
+
+import random
+import string
+from uuid import uuid4
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.backend_data.models import Flight, Seat
+from config.app_settings import (
+    DEFAULT_ECONOMY_ROWS,
+    DEFAULT_FIRST_CLASS_ROWS,
+    DEFAULT_SEATS_PER_ROW,
+    INITIAL_RESERVED_PERCENTAGE,
+    INITIAL_SOLD_PERCENTAGE,
+    SEAT_SEED_MAX_FLIGHTS,
+)
+
+
+def seed_seats_for_flight(
+    session: Session,
+    flight: Flight,
+    rng: random.Random | None = None,
+) -> int:
+    rng = rng or random.Random()
+
+    econ_rows = DEFAULT_ECONOMY_ROWS
+    first_rows = DEFAULT_FIRST_CLASS_ROWS
+    per_row = DEFAULT_SEATS_PER_ROW
+
+    labels: list[tuple[str, str]] = []
+    for r in range(1, econ_rows + 1):
+        for c in range(per_row):
+            labels.append((f"{r}{string.ascii_uppercase[c]}", "ECONOMY"))
+    base_r = econ_rows
+    for r in range(1, first_rows + 1):
+        for c in range(per_row):
+            labels.append((f"{base_r + r}{string.ascii_uppercase[c]}", "FIRST"))
+
+    existing = session.scalars(select(Seat).where(Seat.flight_id == flight.id)).first()
+    if existing:
+        return 0
+
+    seats: list[Seat] = []
+    for num, cls in labels:
+        seats.append(
+            Seat(
+                id=uuid4(),
+                flight_id=flight.id,
+                seat_number=num,
+                seat_class=cls,
+                seat_state="AVAILABLE",
+                version=0,
+            )
+        )
+
+    n = len(seats)
+    sold_n = max(0, min(n, round(n * INITIAL_SOLD_PERCENTAGE / 100)))
+    rem = n - sold_n
+    res_n = max(0, min(rem, round(n * INITIAL_RESERVED_PERCENTAGE / 100)))
+
+    idx = list(range(n))
+    rng.shuffle(idx)
+    sold_idx = set(idx[:sold_n])
+    res_idx = set(idx[sold_n : sold_n + res_n])
+
+    for i, s in enumerate(seats):
+        if i in sold_idx:
+            s.seat_state = "SOLD"
+        elif i in res_idx:
+            s.seat_state = "RESERVED"
+
+    session.add_all(seats)
+    return len(seats)
+
+
+def seed_seats_all_flights(session: Session, seed: int = 42) -> int:
+    rng = random.Random(seed)
+    total = 0
+    q = select(Flight).order_by(Flight.scheduled_departure_utc_ms.asc())
+    if SEAT_SEED_MAX_FLIGHTS is not None:
+        q = q.limit(SEAT_SEED_MAX_FLIGHTS)
+    for flight in session.scalars(q).all():
+        total += seed_seats_for_flight(session, flight, rng=rng)
+    return total

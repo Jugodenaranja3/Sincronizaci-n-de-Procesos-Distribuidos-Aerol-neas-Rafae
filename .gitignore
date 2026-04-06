@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+apps/backend/.venv/
 node_modules/
 dist/
 .env
