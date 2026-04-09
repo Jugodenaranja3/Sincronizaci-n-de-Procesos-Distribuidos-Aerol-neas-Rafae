@@ -7,10 +7,10 @@ from pathlib import Path
 
 from pymongo import ASCENDING
 
-from app.backend_data.csv_load import _csv_fieldnames, _norm_row, practica_row_dep_utc_ms
+from .csv_load import _csv_fieldnames, _norm_row, practica_row_dep_utc_ms
 from config.app_settings import PRACTICA_MAP_AIRCRAFT_ID_TO_REGISTRATION
-from app.backend_data.database import get_mongo_db
-from app.backend_data.time_utils import parse_iso_to_utc_ms, utc_now_ms
+from .database import get_mongo_db
+from .time_utils import parse_iso_to_utc_ms, utc_now_ms
 
 
 def _read_flights_docs(path: Path) -> list[dict]:

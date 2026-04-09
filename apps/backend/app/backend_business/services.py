@@ -6,8 +6,8 @@ from uuid import UUID
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
-from app.backend_data.models import Flight, RouteEdge, Seat
-from app.backend_data.repositories.base import BaseRepository
+from ..backend_data.models import Flight, RouteEdge, Seat
+from ..backend_data.repositories.base import BaseRepository
 
 
 class FlightService(BaseRepository):

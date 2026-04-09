@@ -5,8 +5,8 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.backend_data.models import Flight
-from app.backend_data.time_utils import utc_now_ms
+from .models import Flight
+from .time_utils import utc_now_ms
 
 _TERMINAL = frozenset({"CANCELLED", "COMPLETED", "LANDED"})
 

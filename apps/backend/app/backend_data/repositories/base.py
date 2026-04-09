@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.backend_data.models import Base
+from ..models import Base
 
 T = TypeVar("T", bound=Base)
 

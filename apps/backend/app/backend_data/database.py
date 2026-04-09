@@ -9,7 +9,7 @@ from pymongo.database import Database
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.settings import get_config
+from ..settings import get_config
 
 
 @lru_cache

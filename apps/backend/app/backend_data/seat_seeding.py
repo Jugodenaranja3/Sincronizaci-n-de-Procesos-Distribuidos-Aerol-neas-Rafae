@@ -9,7 +9,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.backend_data.models import Flight, Seat
+from .models import Flight, Seat
 from config.app_settings import (
     DEFAULT_ECONOMY_ROWS,
     DEFAULT_FIRST_CLASS_ROWS,

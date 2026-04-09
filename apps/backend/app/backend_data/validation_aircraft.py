@@ -9,7 +9,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.backend_data.models import Airport, Flight
+from .models import Airport, Flight
 
 
 @dataclass

@@ -5,18 +5,27 @@ from __future__ import annotations
 from fastapi import FastAPI
 from sqlalchemy import text
 
-from app.backend_business.api import router as business_router
-from app.backend_data.database import get_session_factory, mongo_client
-from app.settings import get_config
+from .backend_business.api import router as business_router
+from .backend_data.database import get_session_factory, mongo_client
+from .settings import get_config
+from .sync_runtime.routes_internal.events import router as internal_router
 
 app = FastAPI(title="Aerolíneas Rafael Pabón — API")
+
 app.include_router(business_router)
+app.include_router(internal_router)
 
 
 @app.get("/health")
 def health() -> dict:
     cfg = get_config()
-    out: dict = {"nodeId": cfg.node_id, "postgres": None, "mongo": False}
+    out: dict = {
+        "nodeId": cfg.node_id,
+        "postgres": None,
+        "mongo": False,
+        "publicRoutesLoaded": True,
+        "internalRoutesLoaded": True,
+    }
 
     factory = get_session_factory()
     if factory is None:

@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
-from app.backend_business.schemas import (
+from .schemas import (
     ErrorItem,
     FlightDetail,
     FlightSummary,
@@ -26,10 +26,10 @@ from app.backend_business.schemas import (
     TicketInfo,
     TicketPurchaseCreate,
 )
-from app.backend_business.services import FlightService, RouteService
-from app.backend_data.database import get_session_factory
-from app.backend_data.models import Flight, Passenger, Reservation, Seat, Ticket
-from app.backend_data.time_utils import utc_now_ms
+from .services import FlightService, RouteService
+from ..backend_data.database import get_session_factory
+from ..backend_data.models import Flight, Passenger, Reservation, Seat, Ticket
+from ..backend_data.time_utils import utc_now_ms
 from config.app_settings import API_V1_PREFIX, ROUTE_PRIMARY_CRITERION, ROUTE_SECONDARY_CRITERION
 
 

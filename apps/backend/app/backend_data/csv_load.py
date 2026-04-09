@@ -10,8 +10,8 @@ from uuid import uuid4
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.backend_data.models import Airport, Flight, Reservation, RouteEdge, Seat, Ticket
-from app.backend_data.time_utils import parse_iso_to_utc_ms
+from .models import Airport, Flight, Reservation, RouteEdge, Seat, Ticket
+from .time_utils import parse_iso_to_utc_ms
 from config.app_settings import (
     PRACTICA_MAP_AIRCRAFT_ID_TO_REGISTRATION,
     SYNTHETIC_ROUTE_DURATION_MINUTES,
