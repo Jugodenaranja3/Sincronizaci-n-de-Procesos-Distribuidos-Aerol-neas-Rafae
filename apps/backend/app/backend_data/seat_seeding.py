@@ -74,6 +74,20 @@ def seed_seats_for_flight(
             s.seat_state = "RESERVED"
 
     session.add_all(seats)
+
+    # Populate derived counters on Flight from the seats just seeded.
+    eco_total = sum(1 for s in seats if s.seat_class == "ECONOMY")
+    fst_total = sum(1 for s in seats if s.seat_class == "FIRST")
+
+    flight.economy_seats_total = eco_total
+    flight.first_class_seats_total = fst_total
+    flight.economy_seats_available = sum(1 for s in seats if s.seat_class == "ECONOMY" and s.seat_state == "AVAILABLE")
+    flight.first_class_seats_available = sum(1 for s in seats if s.seat_class == "FIRST" and s.seat_state == "AVAILABLE")
+    flight.economy_seats_sold = sum(1 for s in seats if s.seat_class == "ECONOMY" and s.seat_state == "SOLD")
+    flight.first_class_seats_sold = sum(1 for s in seats if s.seat_class == "FIRST" and s.seat_state == "SOLD")
+    flight.economy_seats_reserved = sum(1 for s in seats if s.seat_class == "ECONOMY" and s.seat_state == "RESERVED")
+    flight.first_class_seats_reserved = sum(1 for s in seats if s.seat_class == "FIRST" and s.seat_state == "RESERVED")
+
     return len(seats)
 
 

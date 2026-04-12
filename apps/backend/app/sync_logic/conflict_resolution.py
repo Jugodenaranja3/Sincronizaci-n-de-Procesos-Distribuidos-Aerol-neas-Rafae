@@ -60,6 +60,13 @@ ASSIGNMENT_EVENT_TYPES = {
     "SEAT_SOLD",
 }
 
+# Events that free a seat — they transition the seat back to an available state.
+# A freeing event can never be the source of a double-assignment conflict.
+SEAT_FREEING_EVENT_TYPES = {
+    "RESERVATION_CANCELLED",
+    "TICKET_REFUNDED",
+}
+
 SEAT_AFFECTING_EVENT_TYPES = {
     "SEAT_RESERVED",
     "SEAT_SOLD",
@@ -138,9 +145,11 @@ def is_allowed_same_passenger_transition(
     event_b: DistributedEvent,
 ) -> bool:
     """
-    Caso permitido por negocio:
-    mismo pasajero, mismo asiento, transición RESERVE -> BUY
-    No debe tratarse como conflicto lógico de doble asignación.
+    Casos permitidos por negocio para el mismo pasajero y mismo asiento:
+      - RESERVE → BUY        (mismo pasajero compra su reserva)
+      - SOLD → REFUND_REQ    (mismo pasajero solicita reembolso de su ticket)
+
+    Estas transiciones secuenciales no representan doble asignación.
     """
     same_passenger = (
         event_a.passengerId != ""
@@ -149,7 +158,12 @@ def is_allowed_same_passenger_transition(
 
     event_pair = {event_a.eventType, event_b.eventType}
 
-    return same_passenger and event_pair == {"SEAT_RESERVED", "SEAT_SOLD"}
+    allowed_pairs = (
+        {"SEAT_RESERVED", "SEAT_SOLD"},
+        {"SEAT_SOLD", "TICKET_REFUND_REQUESTED"},
+    )
+
+    return same_passenger and event_pair in allowed_pairs
 
 
 def events_are_incompatible_for_same_seat(
@@ -162,16 +176,23 @@ def events_are_incompatible_for_same_seat(
     if not is_seat_affecting_event(event_a) or not is_seat_affecting_event(event_b):
         return False
 
+    # Freeing events (cancel, refund-confirm) release the seat back to available.
+    # They can never cause a double-assignment conflict with any other event.
+    if event_a.eventType in SEAT_FREEING_EVENT_TYPES or event_b.eventType in SEAT_FREEING_EVENT_TYPES:
+        return False
+
     if is_allowed_same_passenger_transition(event_a, event_b):
         return False
 
+    # Two concurrent assignment events targeting the same seat = potential double-assignment.
     if is_assignment_event(event_a) and is_assignment_event(event_b):
         return True
 
+    # A refund-pending block conflicts with any new assignment attempt on the same seat.
     if "TICKET_REFUND_REQUESTED" in {event_a.eventType, event_b.eventType}:
         return True
 
-    return True
+    return False
 
 
 def _build_reason_for_winner(winner: DistributedEvent) -> tuple[str, str]:
