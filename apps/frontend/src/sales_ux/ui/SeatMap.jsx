@@ -5,6 +5,7 @@ export default function SeatMap({ flightId, onBack }) {
   const [seats, setSeats] = useState([]);
   const [selectedSeat, setSelectedSeat] = useState(null);
   const [showPurchaseModal, setShowPurchaseModal] = useState(false);
+  const [seatClassFilter, setSeatClassFilter] = useState("Económica");
 
   useEffect(() => {
     const loadedSeats = loadSeats(flightId);
@@ -56,16 +57,28 @@ export default function SeatMap({ flightId, onBack }) {
 
       <div style={{ maxWidth: "800px", margin: "0 auto", backgroundColor: "white", padding: "2rem", borderRadius: "8px", boxShadow: "0 2px 10px rgba(0,0,0,0.1)" }}>
         <h2>Mapa de Asientos</h2>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "1rem", marginBottom: "1rem" }}>
+          <div style={{ fontSize: "0.9rem", color: "#333" }}>
+            Selecciona clase:
+          </div>
+          <select
+            value={seatClassFilter}
+            onChange={(e) => setSeatClassFilter(e.target.value)}
+            style={{ padding: "0.75rem 1rem", borderRadius: "12px", border: "1px solid #cbd5e1", minWidth: "200px" }}
+          >
+            <option value="Económica">Económica</option>
+            <option value="Primera Clase">Primera Clase</option>
+          </select>
+        </div>
         <div style={{ display: "flex", justifyContent: "center", marginBottom: "1rem" }}>
           <div style={{ fontSize: "0.8rem", color: "#666" }}>Frente del avión</div>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "0.5rem", justifyItems: "center" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: "0.5rem", justifyItems: "center" }}>
           {Array.from({ length: Math.ceil(seats.length / 6) }, (_, rowIndex) => (
             <div key={rowIndex} style={{ display: "contents" }}>
-              <div style={{ alignSelf: "center", fontWeight: "bold" }}>{rowIndex + 1}</div>
               {['A', 'B', 'C', 'D', 'E', 'F'].map(seatLetter => {
                 const seat = seats.find(s => s.row === rowIndex + 1 && s.seat === seatLetter);
-                if (!seat) return <div key={seatLetter}></div>;
+                if (!seat || seat.seatClass !== seatClassFilter) return <div key={seatLetter}></div>;
                 return (
                   <button
                     key={seat.id}
@@ -146,6 +159,7 @@ function PurchaseModal({ seat, flight, onPurchase, onCancel, onClose }) {
       }}>
         <h3>Detalles del Asiento {seat.id}</h3>
         <p>Vuelo: {flight.flightNumber} - {flight.origin} → {flight.destination}</p>
+        <p>Clase de asiento: {seat.seatClass}</p>
         <p>Precio: ${flight.price.toLocaleString()}</p>
         <p>Estado: {seat.status === 'reserved' ? 'Reservado' : seat.status === 'purchased' ? 'Comprado' : 'Disponible'}</p>
         <input

@@ -10,7 +10,7 @@ export const mockFlights = [
     arrivalTime: "09:30",
     duration: "1h 30m",
     price: 150000,
-    class: "Economy",
+    class: "Económica",
     seatsAvailable: 45,
     totalSeats: 60
   },
@@ -24,7 +24,7 @@ export const mockFlights = [
     arrivalTime: "11:45",
     duration: "1h 45m",
     price: 180000,
-    class: "Economy",
+    class: "Económica",
     seatsAvailable: 30,
     totalSeats: 60
   },
@@ -38,7 +38,7 @@ export const mockFlights = [
     arrivalTime: "15:30",
     duration: "1h 30m",
     price: 160000,
-    class: "Business",
+    class: "Primera Clase",
     seatsAvailable: 12,
     totalSeats: 30
   },
@@ -64,6 +64,7 @@ export function generateSeats(flightId, totalSeats) {
           id: `${row}${seat}`,
           row,
           seat,
+          seatClass: row <= 2 ? 'Primera Clase' : 'Económica',
           status: 'available', // available, reserved, purchased
           name: '',
           nit: ''
@@ -78,7 +79,10 @@ export function generateSeats(flightId, totalSeats) {
 export function loadSeats(flightId) {
   const stored = localStorage.getItem(`seats_${flightId}`);
   if (stored) {
-    return JSON.parse(stored);
+    return JSON.parse(stored).map((seat) => ({
+      ...seat,
+      seatClass: seat.seatClass || (seat.row <= 2 ? 'Primera Clase' : 'Económica')
+    }));
   }
   const flight = mockFlights.find(f => f.id === flightId);
   return generateSeats(flightId, flight.totalSeats);

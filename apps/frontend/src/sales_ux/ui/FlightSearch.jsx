@@ -3,13 +3,14 @@ import { mockFlights, mockAirports } from "../api_state/mockData.js";
 import SeatMap from "./SeatMap.jsx";
 
 export default function FlightSearch() {
+  const [activeTab, setActiveTab] = useState("Reserva");
   const [searchParams, setSearchParams] = useState({
     origin: "",
     destination: "",
     departureDate: "",
     returnDate: "",
     passengers: 1,
-    class: "Economy"
+    class: "Económica"
   });
   const [results, setResults] = useState([]);
   const [searched, setSearched] = useState(false);
@@ -20,11 +21,11 @@ export default function FlightSearch() {
   };
 
   const handleSearch = () => {
-    // Simulate search: filter flights based on origin and destination
     const filtered = mockFlights.filter(
       (flight) =>
-        flight.origin.includes(searchParams.origin) &&
-        flight.destination.includes(searchParams.destination)
+        flight.origin.toLowerCase().includes(searchParams.origin.toLowerCase()) &&
+        flight.destination.toLowerCase().includes(searchParams.destination.toLowerCase()) &&
+        flight.class === searchParams.class
     );
     setResults(filtered);
     setSearched(true);
@@ -43,87 +44,179 @@ export default function FlightSearch() {
   }
 
   return (
-    <div style={{ fontFamily: "Arial, sans-serif", backgroundColor: "#f5f5f5", minHeight: "100vh" }}>
-      {/* Header inspired by Emirates */}
-      <header style={{ backgroundColor: "#003366", color: "white", padding: "1rem", textAlign: "center" }}>
-        <h1>Aerolíneas Rafael Pabón - Reserva de Vuelos</h1>
-      </header>
-
-      <div style={{ maxWidth: "1200px", margin: "0 auto", padding: "2rem" }}>
-        {/* Search Form */}
-        <div style={{ backgroundColor: "white", padding: "2rem", borderRadius: "8px", boxShadow: "0 2px 10px rgba(0,0,0,0.1)", marginBottom: "2rem" }}>
-          <h2>Buscar Vuelos</h2>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "1rem" }}>
-            <select name="origin" value={searchParams.origin} onChange={handleChange} style={inputStyle}>
-              <option value="">Origen</option>
-              {mockAirports.map(airport => (
-                <option key={airport.code} value={airport.fullName}>{airport.fullName}</option>
-              ))}
-            </select>
-            <select name="destination" value={searchParams.destination} onChange={handleChange} style={inputStyle}>
-              <option value="">Destino</option>
-              {mockAirports.map(airport => (
-                <option key={airport.code} value={airport.fullName}>{airport.fullName}</option>
-              ))}
-            </select>
-            <input type="date" name="departureDate" value={searchParams.departureDate} onChange={handleChange} style={inputStyle} />
-            <input type="date" name="returnDate" value={searchParams.returnDate} onChange={handleChange} style={inputStyle} />
-            <input type="number" name="passengers" value={searchParams.passengers} onChange={handleChange} min="1" style={inputStyle} placeholder="Pasajeros" />
-            <select name="class" value={searchParams.class} onChange={handleChange} style={inputStyle}>
-              <option value="Economy">Económica</option>
-              <option value="Business">Business</option>
-              <option value="First">Primera Clase</option>
-            </select>
+    <div className="page-wrapper">
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-mark">AP</div>
+          <div className="brand-text">
+            <span>Aerolíneas</span>
+            <strong>Pabón</strong>
           </div>
-          <button onClick={handleSearch} style={{ ...buttonStyle, marginTop: "1rem" }}>Buscar Vuelos</button>
         </div>
 
-        {/* Results */}
-        {searched && (
-          <div>
-            <h2>Resultados de Vuelos</h2>
-            {results.length === 0 ? (
+        <nav className="topnav">
+          <span className="locale-pill">ES</span>
+          <span className="country-pill">BOLIVIA ▾</span>
+          <a href="#">Viajes</a>
+          <a href="#">Elévate</a>
+          <a href="#">Centro de Ayuda</a>
+        </nav>
+      </header>
+
+      <section className="search-card-wrapper">
+        <div className="search-card">
+          <div className="search-tabs">
+            {["Reserva", "Cambia tu vuelo", "Iniciar Check-in", "Estado de vuelo"].map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                className={`search-tab ${activeTab === tab ? "active" : ""}`}
+                onClick={() => setActiveTab(tab)}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
+
+          <div className="search-grid">
+            <div className="field-block">
+              <label htmlFor="origin">Origen</label>
+              <select
+                id="origin"
+                name="origin"
+                value={searchParams.origin}
+                onChange={handleChange}
+                className="input-field"
+              >
+                <option value="">Selecciona origen</option>
+                {mockAirports.map((airport) => (
+                  <option key={airport.code} value={airport.fullName}>
+                    {airport.fullName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field-block">
+              <label htmlFor="destination">Destino</label>
+              <select
+                id="destination"
+                name="destination"
+                value={searchParams.destination}
+                onChange={handleChange}
+                className="input-field"
+              >
+                <option value="">Selecciona destino</option>
+                {mockAirports.map((airport) => (
+                  <option key={airport.code} value={airport.fullName}>
+                    {airport.fullName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field-block">
+              <label htmlFor="departureDate">Salida</label>
+              <input
+                id="departureDate"
+                name="departureDate"
+                type="date"
+                value={searchParams.departureDate}
+                onChange={handleChange}
+                className="input-field"
+              />
+            </div>
+
+            <div className="field-block">
+              <label htmlFor="returnDate">Regreso</label>
+              <input
+                id="returnDate"
+                name="returnDate"
+                type="date"
+                value={searchParams.returnDate}
+                onChange={handleChange}
+                className="input-field"
+              />
+            </div>
+          </div>
+
+          <div className="search-grid" style={{ marginTop: "1rem" }}>
+            <div className="field-block">
+              <label htmlFor="passengers">Pasajeros</label>
+              <input
+                id="passengers"
+                name="passengers"
+                type="number"
+                min="1"
+                value={searchParams.passengers}
+                onChange={handleChange}
+                className="input-field"
+              />
+            </div>
+            <div className="field-block">
+              <label htmlFor="class">Clase</label>
+              <select
+                id="class"
+                name="class"
+                value={searchParams.class}
+                onChange={handleChange}
+                className="input-field"
+              >
+                <option value="Económica">Económica</option>
+                <option value="Primera Clase">Primera Clase</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="cta-row">
+            <div className="passenger-summary">
+              {searchParams.class} | {searchParams.passengers} Adulto{searchParams.passengers > 1 ? "s" : ""}
+            </div>
+            <button type="button" className="button-primary" onClick={handleSearch}>
+              Buscar vuelo
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {searched && (
+        <section className="results-panel">
+          {results.length === 0 ? (
+            <div className="result-card">
               <p>No se encontraron vuelos para los criterios seleccionados.</p>
-            ) : (
-              <div style={{ display: "grid", gap: "1rem" }}>
-                {results.map(flight => (
-                  <div key={flight.id} style={{ backgroundColor: "white", padding: "1rem", borderRadius: "8px", boxShadow: "0 1px 5px rgba(0,0,0,0.1)" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <div>
-                        <h3>{flight.flightNumber} - {flight.airline}</h3>
-                        <p>{flight.origin} → {flight.destination}</p>
-                        <p>Salida: {flight.departureTime} | Llegada: {flight.arrivalTime} | Duración: {flight.duration}</p>
-                        <p>Clase: {flight.class} | Asientos disponibles: {flight.seatsAvailable}</p>
-                      </div>
-                      <div style={{ textAlign: "right" }}>
-                        <p style={{ fontSize: "1.5rem", fontWeight: "bold", color: "#003366" }}>${flight.price.toLocaleString()}</p>
-                        <button onClick={() => handleSelectFlight(flight)} style={buttonStyle}>Seleccionar</button>
-                      </div>
+            </div>
+          ) : (
+            results.map((flight) => (
+              <article key={flight.id} className="result-card">
+                <div className="result-header">
+                  <div>
+                    <h3>{flight.flightNumber} • {flight.airline}</h3>
+                    <div className="result-meta">
+                      <span><strong>{flight.origin}</strong> → {flight.destination}</span>
+                      <span>Salida {flight.departureTime} · Llegada {flight.arrivalTime}</span>
                     </div>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+                  <div style={{ textAlign: "right" }}>
+                    <p style={{ margin: 0, fontSize: "1.75rem", fontWeight: 700, color: "var(--primary)" }}>${flight.price.toLocaleString()}</p>
+                    <small style={{ color: "var(--muted)" }}>{flight.duration}</small>
+                  </div>
+                </div>
+
+                <div className="result-meta" style={{ marginTop: "1rem" }}>
+                  <span>Clase: {flight.class}</span>
+                  <span>Asientos disponibles: {flight.seatsAvailable}</span>
+                </div>
+
+                <div className="result-actions">
+                  <button type="button" onClick={() => handleSelectFlight(flight)}>
+                    Seleccionar
+                  </button>
+                </div>
+              </article>
+            ))
+          )}
+        </section>
+      )}
     </div>
   );
 }
-
-const inputStyle = {
-  padding: "0.5rem",
-  border: "1px solid #ccc",
-  borderRadius: "4px",
-  fontSize: "1rem"
-};
-
-const buttonStyle = {
-  backgroundColor: "#003366",
-  color: "white",
-  border: "none",
-  padding: "0.75rem 1.5rem",
-  borderRadius: "4px",
-  cursor: "pointer",
-  fontSize: "1rem"
-};
