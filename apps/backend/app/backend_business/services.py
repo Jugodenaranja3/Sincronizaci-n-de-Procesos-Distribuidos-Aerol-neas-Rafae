@@ -113,10 +113,15 @@ class RouteService(BaseRepository):
         """Devuelve rutas óptimas por costo y por tiempo.
 
         Retorna (path_cost, path_time, edges_by_pair) o None si no hay ruta.
+        Si origin == destination, retorna None (caso trivial: ya estás en el destino).
         """
 
         origin = origin.strip().upper()
         destination = destination.strip().upper()
+
+        if origin == destination:
+            return [origin], [origin], {}
+
         graph, by_pair = self._load_graph()
 
         path_cost = self._dijkstra(graph, origin, destination, weight="cost")

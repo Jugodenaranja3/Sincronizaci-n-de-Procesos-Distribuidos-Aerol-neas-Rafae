@@ -10,7 +10,9 @@ from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
 from .schemas import (
+    DashboardSummaryInfo,
     ErrorItem,
+    FlightDashboardInfo,
     FlightDetail,
     FlightSummary,
     OptimalRoutesInfo,
@@ -25,15 +27,76 @@ from .schemas import (
     SeatInfo,
     TicketInfo,
     TicketPurchaseCreate,
+    TicketReceiptInfo,
 )
 from .services import FlightService, RouteService
 from ..backend_data.database import get_session_factory
-from ..backend_data.models import Flight, Passenger, Reservation, Seat, Ticket
+from ..backend_data.models import Flight, Passenger, Reservation, RouteEdge, Seat, Ticket
+from ..backend_data.repositories.event_persistence import persist_distributed_event
+from ..backend_data.seat_state_utils import update_flight_seat_counters
 from ..backend_data.time_utils import utc_now_ms
-from config.app_settings import API_V1_PREFIX, ROUTE_PRIMARY_CRITERION, ROUTE_SECONDARY_CRITERION
+from ..sync_runtime.constants import (
+    ENTITY_TYPE_SEAT,
+    EVENT_TYPE_RESERVATION_CANCELLED,
+    EVENT_TYPE_SEAT_RESERVED,
+    EVENT_TYPE_SEAT_SOLD,
+    EVENT_TYPE_TICKET_REFUND_REQUESTED,
+    EVENT_TYPE_TICKET_REFUNDED,
+)
+from ..sync_runtime.internal_errors import DistributedOperationAbortError, DistributedTimeoutError
+from ..sync_runtime.runtime_context import get_current_node_id, get_distributed_operation_service
+from config.app_settings import (
+    API_V1_PREFIX,
+    REFUND_PROPAGATION_DELAY_MINUTES,
+    ROUTE_PRIMARY_CRITERION,
+    ROUTE_SECONDARY_CRITERION,
+)
 
 
 router = APIRouter(prefix=API_V1_PREFIX, tags=["api-v1"])
+
+
+# ---------------------------------------------------------------------------
+# Helpers — fare resolution and counter synchronisation
+# ---------------------------------------------------------------------------
+
+def _resolve_fare(session: Session, flight: Flight, seat_class: str) -> int:
+    """Return the itinerary fare for this flight's OD pair.
+
+    Resolution order:
+    1. Direct RouteEdge for the exact flight OD pair (common case).
+    2. If no direct edge exists, sum the segment fares along the lowest-cost
+       Dijkstra path through the route_edges graph.  This handles flights
+       whose origin→destination has no direct matrix entry but is reachable
+       via intermediate airports.
+    3. Returns 0 only when no path exists at all — never silently under-prices
+       a multi-hop itinerary.
+    """
+    origin = flight.origin_airport_code
+    destination = flight.destination_airport_code
+
+    # Fast path: direct edge
+    edge: RouteEdge | None = session.scalars(
+        select(RouteEdge).where(
+            RouteEdge.origin_airport_code == origin,
+            RouteEdge.destination_airport_code == destination,
+        )
+    ).first()
+    if edge is not None:
+        return int(edge.first_class_base_cost if seat_class == "FIRST" else edge.economy_base_cost)
+
+    # Fallback: Dijkstra over route_edges graph
+    result = RouteService(session).compute_optimal_routes(origin, destination)
+    if result is None:
+        return 0
+    path_cost, _path_time, by_pair = result
+    path = path_cost or []
+    total = 0
+    for i in range(len(path) - 1):
+        seg = by_pair.get((path[i], path[i + 1]))
+        if seg is not None:
+            total += int(seg.first_class_base_cost if seat_class == "FIRST" else seg.economy_base_cost)
+    return total
 
 
 def get_db_session() -> Session:
@@ -110,8 +173,17 @@ def get_flight_detail(
         destinationAirportCode=flight.destination_airport_code,
         scheduledDepartureUtcMs=flight.scheduled_departure_utc_ms,
         status=flight.status,
+        aircraftId=flight.aircraft_id,
         aircraftRegistration=flight.aircraft_registration,
         aircraftFleetId=flight.aircraft_fleet_id,
+        economySeatsTotal=flight.economy_seats_total,
+        firstClassSeatsTotal=flight.first_class_seats_total,
+        economySeatsAvailable=flight.economy_seats_available,
+        firstClassSeatsAvailable=flight.first_class_seats_available,
+        economySeatsSold=flight.economy_seats_sold,
+        firstClassSeatsSold=flight.first_class_seats_sold,
+        economySeatsReserved=flight.economy_seats_reserved,
+        firstClassSeatsReserved=flight.first_class_seats_reserved,
     )
 
     return ResponseEnvelope(success=True, message="Flight detail", data=detail)
@@ -185,6 +257,7 @@ def get_optimal_routes(
     def build_variant(path: List[str], criterion: str) -> RouteVariantInfo:
         segments: List[RouteSegmentInfo] = []
         total_cost = 0
+        total_first_class_cost = 0
         total_time = 0
         for i in range(len(path) - 1):
             o = path[i]
@@ -199,10 +272,12 @@ def get_optimal_routes(
                 )
             )
             total_cost += int(edge.economy_base_cost)
+            total_first_class_cost += int(edge.first_class_base_cost)
             total_time += int(edge.duration_minutes or 0)
         return RouteVariantInfo(
             criterion=criterion,
             totalCost=total_cost,
+            totalFirstClassCost=total_first_class_cost,
             totalTimeMinutes=total_time,
             segments=segments,
         )
@@ -313,11 +388,95 @@ def create_reservation(
         vector_clock_snapshot=None,
     )
 
-    # Marcar asiento como reservado
+    # Provisional: mark seat reserved and stage all objects
     seat.seat_state = "RESERVED"
-
     session.add(reservation)
+
+    # Flush to assign DB IDs without committing — required before distributed call
+    session.flush()
+
+    # --- Distributed validation (strong consistency) ---
+    request_id = f"REQ-{uuid4().hex[:12].upper()}"
+    dos = get_distributed_operation_service()
+    entry_extra: dict = {}
+    if payload.entry_city:
+        entry_extra["entryCity"] = payload.entry_city
+    if payload.entry_node_id:
+        entry_extra["entryNodeId"] = payload.entry_node_id
+
+    try:
+        op_result = dos.start_distributed_operation(
+            request_id=request_id,
+            operation_name="reserve_seat",
+            event_type=EVENT_TYPE_SEAT_RESERVED,
+            flight_id=str(flight.id),
+            seat_id=str(seat.id),
+            seat_state_before="AVAILABLE",
+            seat_state_after="RESERVED",
+            passenger_id=str(passenger.id),
+            reservation_id=str(reservation.id),
+            entity_type=ENTITY_TYPE_SEAT,
+            operation_started_at_ms=now_ms,
+            extra_payload=entry_extra or None,
+        )
+    except (DistributedTimeoutError, DistributedOperationAbortError) as exc:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Distributed operation failed before replication",
+            errors=[ErrorItem(code="DISTRIBUTED_TIMEOUT", message=str(exc))],
+        )
+
+    if op_result.reverted:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Seat reservation rejected: replication could not reach all nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_REPLICATION_FAILED", message=op_result.message)],
+        )
+
+    final = dos.finalize_distributed_operation(
+        request_id=request_id,
+        event=op_result.event,
+        operation_name="reserve_seat",
+        operation_started_at_ms=now_ms,
+    )
+
+    if not final.confirmed:
+        session.rollback()
+        dos.clear_operation_state(op_result.distributed_event_id)
+        return ResponseEnvelope(
+            success=False,
+            message="Seat reservation could not be confirmed across nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_NOT_CONFIRMED", message=final.message)],
+        )
+
+    # Confirmed — finalize seat audit fields and persist the distributed event record
+    seat.last_state_changed_at_utc_ms = now_ms
+    seat.last_state_changed_by_node_id = get_current_node_id()
+    seat.version = (seat.version or 0) + 1
+    update_flight_seat_counters(flight, seat.seat_class, "AVAILABLE", "RESERVED")
+
+    persist_distributed_event(
+        session,
+        event_type=op_result.event.eventType,
+        entity_type=op_result.event.entityType,
+        entity_id=op_result.event.entityId,
+        flight_id=op_result.event.flightId,
+        seat_id=op_result.event.seatId,
+        reservation_id=op_result.event.reservationId or "",
+        ticket_id=op_result.event.ticketId or "",
+        passenger_id=op_result.event.passengerId or "",
+        origin_node_id=op_result.event.originNodeId,
+        lamport_time=op_result.event.lamportTime,
+        vector_clock=list(op_result.event.vectorClock),
+        physical_timestamp_ms=op_result.event.physicalTimestamp,
+        payload_json=dict(op_result.event.payloadJson),
+        event_status="CONFIRMED",
+    )
+
     session.commit()
+    dos.clear_operation_state(op_result.distributed_event_id)
 
     info = ReservationInfo(
         id=reservation.id,
@@ -406,11 +565,91 @@ def cancel_reservation(
             ],
         )
 
-    # Actualizar reserva y asiento
+    # Provisional: apply state changes before distributed validation
+    seat_state_before = seat.seat_state  # capture actual pre-cancel state
     reservation.reservation_status = "CANCELLED"
     seat.seat_state = "AVAILABLE"
 
+    session.flush()
+
+    # --- Distributed validation (strong consistency) ---
+    now_ms = utc_now_ms()
+    request_id = f"REQ-{uuid4().hex[:12].upper()}"
+    dos = get_distributed_operation_service()
+    try:
+        op_result = dos.start_distributed_operation(
+            request_id=request_id,
+            operation_name="cancel_reservation",
+            event_type=EVENT_TYPE_RESERVATION_CANCELLED,
+            flight_id=str(reservation.flight_id),
+            seat_id=str(seat.id),
+            seat_state_before=seat_state_before,
+            seat_state_after="AVAILABLE",
+            passenger_id=str(reservation.passenger_id),
+            reservation_id=str(reservation.id),
+            entity_type=ENTITY_TYPE_SEAT,
+            operation_started_at_ms=now_ms,
+        )
+    except (DistributedTimeoutError, DistributedOperationAbortError) as exc:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Distributed operation failed before replication",
+            errors=[ErrorItem(code="DISTRIBUTED_TIMEOUT", message=str(exc))],
+        )
+
+    if op_result.reverted:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Reservation cancellation rejected: replication could not reach all nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_REPLICATION_FAILED", message=op_result.message)],
+        )
+
+    final = dos.finalize_distributed_operation(
+        request_id=request_id,
+        event=op_result.event,
+        operation_name="cancel_reservation",
+        operation_started_at_ms=now_ms,
+    )
+
+    if not final.confirmed:
+        session.rollback()
+        dos.clear_operation_state(op_result.distributed_event_id)
+        return ResponseEnvelope(
+            success=False,
+            message="Reservation cancellation could not be confirmed across nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_NOT_CONFIRMED", message=final.message)],
+        )
+
+    # Confirmed — finalize seat audit fields and persist the distributed event record
+    seat.last_state_changed_at_utc_ms = now_ms
+    seat.last_state_changed_by_node_id = get_current_node_id()
+    seat.version = (seat.version or 0) + 1
+    _cancel_flight = session.get(Flight, reservation.flight_id)
+    if _cancel_flight is not None:
+        update_flight_seat_counters(_cancel_flight, seat.seat_class, seat_state_before, "AVAILABLE")
+
+    persist_distributed_event(
+        session,
+        event_type=op_result.event.eventType,
+        entity_type=op_result.event.entityType,
+        entity_id=op_result.event.entityId,
+        flight_id=op_result.event.flightId,
+        seat_id=op_result.event.seatId,
+        reservation_id=op_result.event.reservationId or "",
+        ticket_id=op_result.event.ticketId or "",
+        passenger_id=op_result.event.passengerId or "",
+        origin_node_id=op_result.event.originNodeId,
+        lamport_time=op_result.event.lamportTime,
+        vector_clock=list(op_result.event.vectorClock),
+        physical_timestamp_ms=op_result.event.physicalTimestamp,
+        payload_json=dict(op_result.event.payloadJson),
+        event_status="CONFIRMED",
+    )
+
     session.commit()
+    dos.clear_operation_state(op_result.distributed_event_id)
 
     info = ReservationInfo(
         id=reservation.id,
@@ -628,24 +867,108 @@ def purchase_ticket(
             ],
         )
 
-    # Generar ticket
+    # Provisional: create ticket and mark seat sold before distributed validation
+    seat_state_before = seat.seat_state  # AVAILABLE or RESERVED
     ticket = Ticket(
         id=uuid4(),
         ticket_number=f"T-{uuid4().hex[:12].upper()}",
         passenger_id=passenger.id,
         ticket_status="PAID",
-        price_paid=0,
+        price_paid=_resolve_fare(session, flight, seat.seat_class),
+        issued_at_utc_ms=utc_now_ms(),
         pdf_path=None,
         lamport_time=0,
         flight_id=flight.id,
         seat_id=seat.id,
     )
-
-    # Actualizar estados
     seat.seat_state = "SOLD"
 
     session.add(ticket)
+    session.flush()
+
+    # --- Distributed validation (strong consistency) ---
+    now_ms = utc_now_ms()
+    request_id = f"REQ-{uuid4().hex[:12].upper()}"
+    dos = get_distributed_operation_service()
+    purchase_entry_extra: dict = {}
+    if payload.entry_city:
+        purchase_entry_extra["entryCity"] = payload.entry_city
+    if payload.entry_node_id:
+        purchase_entry_extra["entryNodeId"] = payload.entry_node_id
+    try:
+        op_result = dos.start_distributed_operation(
+            request_id=request_id,
+            operation_name="purchase_ticket",
+            event_type=EVENT_TYPE_SEAT_SOLD,
+            flight_id=str(flight.id),
+            seat_id=str(seat.id),
+            seat_state_before=seat_state_before,
+            seat_state_after="SOLD",
+            passenger_id=str(passenger.id),
+            reservation_id=str(reservation.id) if reservation else "",
+            ticket_id=str(ticket.id),
+            entity_type=ENTITY_TYPE_SEAT,
+            operation_started_at_ms=now_ms,
+            extra_payload=purchase_entry_extra or None,
+        )
+    except (DistributedTimeoutError, DistributedOperationAbortError) as exc:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Distributed operation failed before replication",
+            errors=[ErrorItem(code="DISTRIBUTED_TIMEOUT", message=str(exc))],
+        )
+
+    if op_result.reverted:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket purchase rejected: replication could not reach all nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_REPLICATION_FAILED", message=op_result.message)],
+        )
+
+    final = dos.finalize_distributed_operation(
+        request_id=request_id,
+        event=op_result.event,
+        operation_name="purchase_ticket",
+        operation_started_at_ms=now_ms,
+    )
+
+    if not final.confirmed:
+        session.rollback()
+        dos.clear_operation_state(op_result.distributed_event_id)
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket purchase could not be confirmed across nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_NOT_CONFIRMED", message=final.message)],
+        )
+
+    # Confirmed — finalize seat audit fields and persist the distributed event record
+    seat.last_state_changed_at_utc_ms = now_ms
+    seat.last_state_changed_by_node_id = get_current_node_id()
+    seat.version = (seat.version or 0) + 1
+    update_flight_seat_counters(flight, seat.seat_class, seat_state_before, "SOLD")
+
+    persist_distributed_event(
+        session,
+        event_type=op_result.event.eventType,
+        entity_type=op_result.event.entityType,
+        entity_id=op_result.event.entityId,
+        flight_id=op_result.event.flightId,
+        seat_id=op_result.event.seatId,
+        reservation_id=op_result.event.reservationId or "",
+        ticket_id=op_result.event.ticketId or "",
+        passenger_id=op_result.event.passengerId or "",
+        origin_node_id=op_result.event.originNodeId,
+        lamport_time=op_result.event.lamportTime,
+        vector_clock=list(op_result.event.vectorClock),
+        physical_timestamp_ms=op_result.event.physicalTimestamp,
+        payload_json=dict(op_result.event.payloadJson),
+        event_status="CONFIRMED",
+    )
+
     session.commit()
+    dos.clear_operation_state(op_result.distributed_event_id)
 
     info = TicketInfo(
         id=ticket.id,
@@ -657,3 +980,453 @@ def purchase_ticket(
     )
 
     return ResponseEnvelope(success=True, message="Ticket purchased", data=info)
+
+
+@router.post(
+    "/tickets/{ticket_id}/refund-request",
+    response_model=ResponseEnvelope[TicketInfo],
+)
+def refund_request(
+    ticket_id: UUID,
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[TicketInfo]:
+    """Solicitar reembolso de un ticket.
+
+    Reglas:
+    - El ticket debe estar en estado PAID.
+    - El asiento asociado debe existir.
+    - Operación de fuerte consistencia: se requiere confirmación distribuida.
+    - Resultado: ticket → REFUND_PENDING, asiento → REFUND_PENDING (asiento bloqueado).
+    """
+    ticket: Ticket | None = session.get(Ticket, ticket_id)
+    if not ticket:
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket not found",
+            errors=[ErrorItem(code="TICKET_NOT_FOUND", message="Ticket does not exist")],
+        )
+
+    if ticket.ticket_status != "PAID":
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket is not eligible for refund",
+            errors=[
+                ErrorItem(
+                    code="TICKET_NOT_PAID",
+                    message=f"Ticket status is {ticket.ticket_status!r}; only PAID tickets can be refunded.",
+                )
+            ],
+        )
+
+    seat: Seat | None = session.get(Seat, ticket.seat_id)
+    if not seat:
+        return ResponseEnvelope(
+            success=False,
+            message="Seat not found for ticket",
+            errors=[ErrorItem(code="SEAT_NOT_FOUND", message="Seat associated to ticket does not exist")],
+        )
+
+    # Provisional state changes
+    seat_state_before = seat.seat_state
+    ticket.ticket_status = "REFUND_PENDING"
+    seat.seat_state = "REFUND_PENDING"
+    session.flush()
+
+    # --- Distributed validation (strong consistency) ---
+    now_ms = utc_now_ms()
+    request_id = f"REQ-{uuid4().hex[:12].upper()}"
+    dos = get_distributed_operation_service()
+    try:
+        op_result = dos.start_distributed_operation(
+            request_id=request_id,
+            operation_name="refund_request",
+            event_type=EVENT_TYPE_TICKET_REFUND_REQUESTED,
+            flight_id=str(ticket.flight_id) if ticket.flight_id else "",
+            seat_id=str(seat.id),
+            seat_state_before=seat_state_before,
+            seat_state_after="REFUND_PENDING",
+            passenger_id=str(ticket.passenger_id),
+            ticket_id=str(ticket.id),
+            entity_type=ENTITY_TYPE_SEAT,
+            operation_started_at_ms=now_ms,
+        )
+    except (DistributedTimeoutError, DistributedOperationAbortError) as exc:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Distributed operation failed before replication",
+            errors=[ErrorItem(code="DISTRIBUTED_TIMEOUT", message=str(exc))],
+        )
+
+    if op_result.reverted:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Refund request rejected: replication could not reach all nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_REPLICATION_FAILED", message=op_result.message)],
+        )
+
+    final = dos.finalize_distributed_operation(
+        request_id=request_id,
+        event=op_result.event,
+        operation_name="refund_request",
+        operation_started_at_ms=now_ms,
+    )
+
+    if not final.confirmed:
+        session.rollback()
+        dos.clear_operation_state(op_result.distributed_event_id)
+        return ResponseEnvelope(
+            success=False,
+            message="Refund request could not be confirmed across nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_NOT_CONFIRMED", message=final.message)],
+        )
+
+    # Confirmed — update seat audit fields and persist distributed event
+    seat.last_state_changed_at_utc_ms = now_ms
+    seat.last_state_changed_by_node_id = get_current_node_id()
+    seat.version = (seat.version or 0) + 1
+    if ticket.flight_id:
+        update_flight_seat_counters(
+            session.get(Flight, ticket.flight_id), seat.seat_class, seat_state_before, "REFUND_PENDING"
+        )
+
+    persist_distributed_event(
+        session,
+        event_type=op_result.event.eventType,
+        entity_type=op_result.event.entityType,
+        entity_id=op_result.event.entityId,
+        flight_id=op_result.event.flightId,
+        seat_id=op_result.event.seatId,
+        reservation_id=op_result.event.reservationId or "",
+        ticket_id=op_result.event.ticketId or "",
+        passenger_id=op_result.event.passengerId or "",
+        origin_node_id=op_result.event.originNodeId,
+        lamport_time=op_result.event.lamportTime,
+        vector_clock=list(op_result.event.vectorClock),
+        physical_timestamp_ms=op_result.event.physicalTimestamp,
+        payload_json=dict(op_result.event.payloadJson),
+        event_status="CONFIRMED",
+    )
+
+    session.commit()
+    dos.clear_operation_state(op_result.distributed_event_id)
+
+    info = TicketInfo(
+        id=ticket.id,
+        ticketNumber=ticket.ticket_number,
+        passengerId=ticket.passenger_id,
+        flightId=ticket.flight_id,
+        seatId=ticket.seat_id,
+        ticketStatus=ticket.ticket_status,
+    )
+
+    return ResponseEnvelope(success=True, message="Refund requested — seat is blocked", data=info)
+
+
+@router.post(
+    "/tickets/{ticket_id}/refund-confirm",
+    response_model=ResponseEnvelope[TicketInfo],
+)
+def refund_confirm(
+    ticket_id: UUID,
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[TicketInfo]:
+    """Confirmar el reembolso de un ticket (consistencia eventual).
+
+    Reglas:
+    - El ticket debe estar en estado REFUND_PENDING.
+    - La demora de 15 minutos es semántica del flujo de negocio; el llamador
+      es responsable de no invocar este endpoint antes de que transcurra ese plazo.
+    - Consistencia eventual: se replica a los nodos pares pero la operación se
+      confirma localmente aunque la replicación sea parcial.
+    - Resultado: ticket → REFUNDED, asiento → REFUNDED_AVAILABLE.
+    """
+    ticket: Ticket | None = session.get(Ticket, ticket_id)
+    if not ticket:
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket not found",
+            errors=[ErrorItem(code="TICKET_NOT_FOUND", message="Ticket does not exist")],
+        )
+
+    if ticket.ticket_status != "REFUND_PENDING":
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket is not pending refund",
+            errors=[
+                ErrorItem(
+                    code="TICKET_NOT_REFUND_PENDING",
+                    message=f"Ticket status is {ticket.ticket_status!r}; only REFUND_PENDING tickets can be confirmed.",
+                )
+            ],
+        )
+
+    seat: Seat | None = session.get(Seat, ticket.seat_id)
+    if not seat:
+        return ResponseEnvelope(
+            success=False,
+            message="Seat not found for ticket",
+            errors=[ErrorItem(code="SEAT_NOT_FOUND", message="Seat associated to ticket does not exist")],
+        )
+
+    # Enforce the configured refund propagation delay.
+    # The seat's last_state_changed_at_utc_ms is set when refund_request is confirmed,
+    # so it marks exactly when the refund-pending block started.
+    # Change REFUND_PROPAGATION_DELAY_MINUTES in config/app_settings.py to adjust (set 0 for testing).
+    if REFUND_PROPAGATION_DELAY_MINUTES > 0 and seat.last_state_changed_at_utc_ms is not None:
+        elapsed_ms = utc_now_ms() - seat.last_state_changed_at_utc_ms
+        required_ms = REFUND_PROPAGATION_DELAY_MINUTES * 60 * 1000
+        if elapsed_ms < required_ms:
+            remaining_s = (required_ms - elapsed_ms) // 1000
+            return ResponseEnvelope(
+                success=False,
+                message="Refund confirm not yet allowed",
+                errors=[
+                    ErrorItem(
+                        code="REFUND_DELAY_NOT_MET",
+                        message=(
+                            f"Refund confirm requires {REFUND_PROPAGATION_DELAY_MINUTES} minute(s) "
+                            f"after refund request. {remaining_s}s remaining."
+                        ),
+                    )
+                ],
+            )
+
+    # Apply state transitions
+    seat_state_before = seat.seat_state
+    ticket.ticket_status = "REFUNDED"
+    seat.seat_state = "REFUNDED_AVAILABLE"
+    seat.last_state_changed_at_utc_ms = utc_now_ms()
+    seat.last_state_changed_by_node_id = get_current_node_id()
+    seat.version = (seat.version or 0) + 1
+    if ticket.flight_id:
+        update_flight_seat_counters(
+            session.get(Flight, ticket.flight_id), seat.seat_class, seat_state_before, "REFUNDED_AVAILABLE"
+        )
+    session.flush()
+
+    # --- Eventual consistency: best-effort replication ---
+    now_ms = utc_now_ms()
+    request_id = f"REQ-{uuid4().hex[:12].upper()}"
+    dos = get_distributed_operation_service()
+    op_event = None
+    try:
+        op_result = dos.start_distributed_operation(
+            request_id=request_id,
+            operation_name="refund_confirm",
+            event_type=EVENT_TYPE_TICKET_REFUNDED,
+            flight_id=str(ticket.flight_id) if ticket.flight_id else "",
+            seat_id=str(seat.id),
+            seat_state_before=seat_state_before,
+            seat_state_after="REFUNDED_AVAILABLE",
+            passenger_id=str(ticket.passenger_id),
+            ticket_id=str(ticket.id),
+            entity_type=ENTITY_TYPE_SEAT,
+            operation_started_at_ms=now_ms,
+        )
+        op_event = op_result.event
+        dos.clear_operation_state(op_result.distributed_event_id)
+    except Exception:
+        # Eventual consistency — replication failure does not block local commit.
+        # Create a local event object for persistence even without replication.
+        op_event = dos.create_local_event(
+            event_type=EVENT_TYPE_TICKET_REFUNDED,
+            entity_type=ENTITY_TYPE_SEAT,
+            entity_id=str(seat.id),
+            flight_id=str(ticket.flight_id) if ticket.flight_id else "",
+            seat_id=str(seat.id),
+            operation_name="refund_confirm",
+            payload_json={
+                "operation": "refund_confirm",
+                "seatStateBefore": seat_state_before,
+                "seatStateAfter": "REFUNDED_AVAILABLE",
+            },
+            passenger_id=str(ticket.passenger_id),
+            ticket_id=str(ticket.id),
+        )
+
+    # Always persist the local event record and commit (eventual consistency)
+    persist_distributed_event(
+        session,
+        event_type=op_event.eventType,
+        entity_type=op_event.entityType,
+        entity_id=op_event.entityId,
+        flight_id=op_event.flightId,
+        seat_id=op_event.seatId,
+        reservation_id=op_event.reservationId or "",
+        ticket_id=op_event.ticketId or "",
+        passenger_id=op_event.passengerId or "",
+        origin_node_id=op_event.originNodeId,
+        lamport_time=op_event.lamportTime,
+        vector_clock=list(op_event.vectorClock),
+        physical_timestamp_ms=op_event.physicalTimestamp,
+        payload_json=dict(op_event.payloadJson),
+        event_status="CONFIRMED",
+    )
+
+    session.commit()
+
+    info = TicketInfo(
+        id=ticket.id,
+        ticketNumber=ticket.ticket_number,
+        passengerId=ticket.passenger_id,
+        flightId=ticket.flight_id,
+        seatId=ticket.seat_id,
+        ticketStatus=ticket.ticket_status,
+    )
+
+    return ResponseEnvelope(success=True, message="Refund confirmed — seat is REFUNDED_AVAILABLE", data=info)
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/dashboard/summary",
+    response_model=ResponseEnvelope[DashboardSummaryInfo],
+)
+def get_dashboard_summary(
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[DashboardSummaryInfo]:
+    """Resumen operativo global: vuelos, asientos y tickets."""
+    from sqlalchemy import func
+    from ..backend_data.models import Flight as _Flight, Seat as _Seat, Ticket as _Ticket
+
+    total_flights = session.scalar(select(func.count(_Flight.id))) or 0
+    flights_with_seats = session.scalar(
+        select(func.count(_Flight.id)).where(_Flight.economy_seats_total.isnot(None))
+    ) or 0
+
+    seat_counts: dict[str, int] = {}
+    rows = session.execute(
+        select(_Seat.seat_state, func.count(_Seat.id)).group_by(_Seat.seat_state)
+    ).all()
+    for state, cnt in rows:
+        seat_counts[state] = cnt
+
+    ticket_counts: dict[str, int] = {}
+    trows = session.execute(
+        select(_Ticket.ticket_status, func.count(_Ticket.id)).group_by(_Ticket.ticket_status)
+    ).all()
+    for status, cnt in trows:
+        ticket_counts[status] = cnt
+
+    total_seats = sum(seat_counts.values())
+
+    info = DashboardSummaryInfo(
+        totalFlights=total_flights,
+        flightsWithSeats=flights_with_seats,
+        flightsWithoutSeats=total_flights - flights_with_seats,
+        totalSeats=total_seats,
+        seatsAvailable=seat_counts.get("AVAILABLE", 0),
+        seatsReserved=seat_counts.get("RESERVED", 0),
+        seatsSold=seat_counts.get("SOLD", 0),
+        seatsRefundPending=seat_counts.get("REFUND_PENDING", 0),
+        seatsRefundedAvailable=seat_counts.get("REFUNDED_AVAILABLE", 0),
+        totalTickets=sum(ticket_counts.values()),
+        ticketsPaid=ticket_counts.get("PAID", 0),
+        ticketsRefundPending=ticket_counts.get("REFUND_PENDING", 0),
+        ticketsRefunded=ticket_counts.get("REFUNDED", 0),
+    )
+    return ResponseEnvelope(success=True, message="Dashboard summary", data=info)
+
+
+@router.get(
+    "/dashboard/flights",
+    response_model=ResponseEnvelope[List[FlightDashboardInfo]],
+)
+def get_dashboard_flights(
+    limit: int = Query(default=50, ge=1, le=200),
+    only_with_seats: bool = Query(default=True, alias="onlyWithSeats"),
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[List[FlightDashboardInfo]]:
+    """Lista de vuelos con contadores de asientos para panel de gestión."""
+    from ..backend_data.models import Flight as _Flight
+
+    stmt = select(_Flight).order_by(_Flight.scheduled_departure_utc_ms.asc())
+    if only_with_seats:
+        stmt = stmt.where(_Flight.economy_seats_total.isnot(None))
+    stmt = stmt.limit(limit)
+
+    flights = list(session.scalars(stmt).all())
+    items = [
+        FlightDashboardInfo(
+            id=f.id,
+            flightCode=f.flight_code,
+            originAirportCode=f.origin_airport_code,
+            destinationAirportCode=f.destination_airport_code,
+            scheduledDepartureUtcMs=f.scheduled_departure_utc_ms,
+            status=f.status,
+            economySeatsTotal=f.economy_seats_total,
+            firstClassSeatsTotal=f.first_class_seats_total,
+            economySeatsAvailable=f.economy_seats_available,
+            firstClassSeatsAvailable=f.first_class_seats_available,
+            economySeatsSold=f.economy_seats_sold,
+            firstClassSeatsSold=f.first_class_seats_sold,
+            economySeatsReserved=f.economy_seats_reserved,
+            firstClassSeatsReserved=f.first_class_seats_reserved,
+        )
+        for f in flights
+    ]
+    meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+    return ResponseEnvelope(success=True, message="Dashboard flights", data=items, meta=meta)
+
+
+# ---------------------------------------------------------------------------
+# Ticket receipt (comprobante)
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/tickets/{ticket_id}/receipt",
+    response_model=ResponseEnvelope[TicketReceiptInfo],
+)
+def get_ticket_receipt(
+    ticket_id: UUID,
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[TicketReceiptInfo]:
+    """Comprobante de ticket con todos los datos del pasajero, vuelo y asiento.
+
+    Devuelve los datos estructurados necesarios para generar un comprobante
+    o impresión en el frontend.
+    """
+    ticket: Ticket | None = session.get(Ticket, ticket_id)
+    if not ticket:
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket not found",
+            errors=[ErrorItem(code="TICKET_NOT_FOUND", message="Ticket does not exist")],
+        )
+
+    passenger: Passenger | None = session.get(Passenger, ticket.passenger_id)
+    if not passenger:
+        return ResponseEnvelope(
+            success=False,
+            message="Passenger not found for ticket",
+            errors=[ErrorItem(code="PASSENGER_NOT_FOUND", message="Passenger record missing")],
+        )
+
+    flight: Flight | None = session.get(Flight, ticket.flight_id) if ticket.flight_id else None
+    seat: Seat | None = session.get(Seat, ticket.seat_id) if ticket.seat_id else None
+
+    info = TicketReceiptInfo(
+        ticketId=ticket.id,
+        ticketNumber=ticket.ticket_number,
+        ticketStatus=ticket.ticket_status,
+        issuedAtUtcMs=ticket.issued_at_utc_ms,
+        pricePaid=ticket.price_paid,
+        passengerId=passenger.id,
+        passportNumber=passenger.passport_number,
+        fullName=passenger.full_name,
+        email=passenger.email,
+        flightId=flight.id if flight else None,
+        flightCode=flight.flight_code if flight else None,
+        originAirportCode=flight.origin_airport_code if flight else None,
+        destinationAirportCode=flight.destination_airport_code if flight else None,
+        scheduledDepartureUtcMs=flight.scheduled_departure_utc_ms if flight else None,
+        seatNumber=seat.seat_number if seat else None,
+        seatClass=seat.seat_class if seat else None,
+        seatState=seat.seat_state if seat else None,
+    )
+    return ResponseEnvelope(success=True, message="Ticket receipt", data=info)

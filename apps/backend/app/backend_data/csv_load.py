@@ -10,13 +10,10 @@ from uuid import uuid4
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from .models import Airport, Flight, Reservation, RouteEdge, Seat, Ticket
+from .models import Airport, Flight, Passenger, Reservation, RouteEdge, Seat, Ticket
 from .time_utils import parse_iso_to_utc_ms
 from config.app_settings import (
     PRACTICA_MAP_AIRCRAFT_ID_TO_REGISTRATION,
-    SYNTHETIC_ROUTE_DURATION_MINUTES,
-    SYNTHETIC_ROUTE_ECONOMY_COST,
-    SYNTHETIC_ROUTE_FIRST_CLASS_COST,
 )
 
 
@@ -74,40 +71,43 @@ def ensure_airport(session: Session, code: str) -> None:
     )
 
 
-def fill_route_edges_for_loaded_flights(session: Session, matrix_input_dir: Path | None) -> int:
+def fill_route_edges_from_matrices(session: Session, matrix_input_dir: Path | None) -> int:
     """
-    Una arista RouteEdge por cada par (origen, destino) distinto presente en vuelos.
-    Si existen los tres CSV de matrices en `matrix_input_dir`, usa costes/tiempos para los pares que aparezcan allí;
-    el resto usa SYNTHETIC_ROUTE_* de app_settings.
-    """
-    matrix_edges: dict[tuple[str, str], tuple[int, int, int | None]] = {}
-    if matrix_input_dir is not None:
-        econ_p = matrix_input_dir / "cost_matrix_economy.csv"
-        first_p = matrix_input_dir / "cost_matrix_first_class.csv"
-        t_p = matrix_input_dir / "time_matrix.csv"
-        if all(p.exists() for p in (econ_p, first_p, t_p)):
-            econ = _read_matrix(econ_p)
-            first = _read_matrix(first_p)
-            tmap = _read_matrix(t_p)
-            for (o, d) in set(econ) & set(first):
-                matrix_edges[(o, d)] = (econ[(o, d)], first[(o, d)], tmap.get((o, d)))
+    Genera RouteEdge exclusivamente desde las matrices de coste y tiempo.
 
-    pairs = {
+    Reglas:
+    - Un par (origen, destino) es una ruta directa si y solo si aparece en
+      AMBOS cost_matrix_economy.csv y cost_matrix_first_class.csv.
+    - Celdas vacías en cualquier matrix = sin ruta directa = no se crea arista.
+    - origin == destination nunca produce una arista.
+    - No se usan valores sintéticos de fallback; las matrices son la única fuente.
+    - Si matrix_input_dir es None o los CSV no existen, no se generan aristas.
+    """
+    if matrix_input_dir is None:
+        session.execute(delete(RouteEdge))
+        return 0
+
+    econ_p = matrix_input_dir / "cost_matrix_economy.csv"
+    first_p = matrix_input_dir / "cost_matrix_first_class.csv"
+    t_p = matrix_input_dir / "time_matrix.csv"
+
+    if not all(p.exists() for p in (econ_p, first_p, t_p)):
+        session.execute(delete(RouteEdge))
+        return 0
+
+    econ = _read_matrix(econ_p)
+    first = _read_matrix(first_p)
+    tmap = _read_matrix(t_p)
+
+    direct_pairs = sorted(
         (o, d)
-        for o, d in session.execute(
-            select(Flight.origin_airport_code, Flight.destination_airport_code).distinct()
-        )
-    }
+        for (o, d) in set(econ) & set(first)
+        if o != d
+    )
 
     session.execute(delete(RouteEdge))
     count = 0
-    for (o, d) in sorted(pairs):
-        if (o, d) in matrix_edges:
-            eco, fst, minutes = matrix_edges[(o, d)]
-        else:
-            eco = SYNTHETIC_ROUTE_ECONOMY_COST
-            fst = SYNTHETIC_ROUTE_FIRST_CLASS_COST
-            minutes = SYNTHETIC_ROUTE_DURATION_MINUTES
+    for (o, d) in direct_pairs:
         ensure_airport(session, o)
         ensure_airport(session, d)
         session.add(
@@ -115,13 +115,18 @@ def fill_route_edges_for_loaded_flights(session: Session, matrix_input_dir: Path
                 id=uuid4(),
                 origin_airport_code=o,
                 destination_airport_code=d,
-                economy_base_cost=eco,
-                first_class_base_cost=fst,
-                duration_minutes=minutes,
+                economy_base_cost=econ[(o, d)],
+                first_class_base_cost=first[(o, d)],
+                duration_minutes=tmap.get((o, d)),
             )
         )
         count += 1
     return count
+
+
+# Keep the old name as an alias so existing callers continue to work
+# without changes; both names call the same implementation.
+fill_route_edges_for_loaded_flights = fill_route_edges_from_matrices
 
 
 def _clear_flight_dependents(session: Session) -> None:
@@ -235,3 +240,77 @@ def load_flights(session: Session, flights_path: Path, replace: bool = True) -> 
     if "flight_date" in fields and "flight_time" in fields and "aircraft_id" in fields:
         return _load_flights_practica(session, flights_path, replace=replace)
     return _load_flights_legacy(session, flights_path, replace=replace)
+
+
+def load_passengers_from_csv(
+    session: Session,
+    csv_path: Path,
+    *,
+    batch_size: int = 500,
+) -> int:
+    """Load passengers from a CSV file into the passengers table.
+
+    Expected CSV columns
+    --------------------
+    passport_number   required  unique passenger identifier (e.g. "AB123456")
+    full_name         required  display name (e.g. "Jane Doe")
+    email             optional  contact e-mail; leave blank or omit column if unknown
+
+    Idempotency
+    -----------
+    Passengers already present in the DB (matched by passport_number) are skipped.
+    Running this function multiple times against the same or overlapping CSV files
+    is safe — it never duplicates or overwrites existing passenger records.
+
+    Returns the count of *newly inserted* passengers.
+
+    CSV format notes
+    ----------------
+    - UTF-8 encoding (BOM-tolerant via utf-8-sig)
+    - Comma-separated; first row must be a header row
+    - Blank email cells are stored as NULL
+    - Rows with empty passport_number or full_name are silently skipped
+    """
+    # Load the complete set of existing passport numbers once to avoid
+    # per-row SELECT queries inside the loop.
+    existing: set[str] = {
+        row[0]
+        for row in session.execute(
+            select(Passenger.passport_number)
+        ).all()
+    }
+
+    inserted = 0
+    batch: list[Passenger] = []
+
+    with csv_path.open(newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            r = _norm_row(row)
+            passport = r.get("passport_number", "").strip()
+            full_name = r.get("full_name", "").strip()
+            if not passport or not full_name:
+                continue
+            if passport in existing:
+                continue
+            email_raw = r.get("email", "").strip()
+            batch.append(
+                Passenger(
+                    id=uuid4(),
+                    passport_number=passport,
+                    full_name=full_name,
+                    email=email_raw if email_raw else None,
+                )
+            )
+            existing.add(passport)  # guard against duplicates within the same CSV
+            inserted += 1
+            if len(batch) >= batch_size:
+                session.add_all(batch)
+                session.flush()
+                batch.clear()
+
+    if batch:
+        session.add_all(batch)
+        session.flush()
+
+    return inserted

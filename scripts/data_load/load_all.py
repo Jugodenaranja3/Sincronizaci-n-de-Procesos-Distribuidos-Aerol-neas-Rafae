@@ -39,6 +39,10 @@ from app.backend_data.csv_load import (
 from app.backend_data.database import clear_db_cache
 from app.backend_data.models import Base
 from app.backend_data.mongo_seed import seed_mongo_from_inputs
+from app.backend_data.node_registry import (
+    seed_distributed_nodes_mongo,
+    seed_distributed_nodes_pg,
+)
 from app.backend_data.normalization import normalize_future_flights_to_scheduled
 from app.backend_data.seat_seeding import seed_seats_all_flights
 from app.backend_data.validation_aircraft import run_operational_validations
@@ -54,7 +58,11 @@ DEFAULT_INPUT_DIR = ROOT / "data" / "input"
 
 
 def load_postgres_node(
-    postgres_url: str, flights_csv: Path, input_dir: Path | None
+    postgres_url: str,
+    flights_csv: Path,
+    input_dir: Path | None,
+    *,
+    node_id: str,
 ) -> None:
     """Carga y prepara un nodo PostgreSQL."""
     print(f"--- Iniciando carga en nodo PostgreSQL: {postgres_url.split('@')[-1]} ---")
@@ -76,7 +84,8 @@ def load_postgres_node(
         n_edges = fill_route_edges_for_loaded_flights(session, input_dir)
 
         print("Normalizando vuelos futuros a 'SCHEDULED'...")
-        normalize_future_flights_to_scheduled(session)
+        n_normalized = normalize_future_flights_to_scheduled(session, node_id=node_id)
+        print(f"  {n_normalized} vuelos normalizados a SCHEDULED (historial escrito).")
 
         print("Ejecutando validaciones de consistencia operativa...")
         issues = run_operational_validations(session)
@@ -87,10 +96,16 @@ def load_postgres_node(
 
         print("Generando asientos para todos los vuelos...")
         n_seats = seed_seats_all_flights(session)
+
+        print("Registrando topología de nodos distribuidos...")
+        n_nodes = seed_distributed_nodes_pg(session)
+        print(f"  {n_nodes} nodos insertados en distributed_nodes.")
+
         session.commit()
 
     print(
-        f"OK: {n_flights} vuelos, {n_edges} aristas, {n_seats} asientos, {len(issues)} incidencias."
+        f"OK: {n_flights} vuelos, {n_edges} aristas, {n_seats} asientos, "
+        f"{n_normalized} normalizados, {len(issues)} incidencias."
     )
     print(f"--- Carga finalizada en nodo PostgreSQL: {postgres_url.split('@')[-1]} ---")
 
@@ -103,7 +118,15 @@ def load_mongo_node(flights_csv: Path, input_dir: Path | None) -> None:
         matrix_input_dir=input_dir,
         wipe=True,
     )
-    print(f"OK: {counts.get('flights', 0)} vuelos y {counts.get('matrices', 0)} matrices cargadas en MongoDB.")
+    print(
+        f"OK: {counts.get('flights', 0)} vuelos y "
+        f"{counts.get('matrices_total', 0)} matrices cargadas en MongoDB."
+    )
+
+    print("Registrando topología de nodos distribuidos en MongoDB...")
+    n_nodes = seed_distributed_nodes_mongo()
+    print(f"  {n_nodes} nodos insertados en distributed_nodes.")
+
     print("--- Carga finalizada en nodo MongoDB ---")
 
 
@@ -128,9 +151,9 @@ def main() -> None:
 
     try:
         # Cargar datos en los nodos PostgreSQL
-        load_postgres_node(POSTGRES_URL_NODE_1, DEFAULT_FLIGHTS_CSV, input_dir)
+        load_postgres_node(POSTGRES_URL_NODE_1, DEFAULT_FLIGHTS_CSV, input_dir, node_id="NODE_1")
         print("\n")
-        load_postgres_node(POSTGRES_URL_NODE_2, DEFAULT_FLIGHTS_CSV, input_dir)
+        load_postgres_node(POSTGRES_URL_NODE_2, DEFAULT_FLIGHTS_CSV, input_dir, node_id="NODE_2")
         print("\n")
 
         # Cargar datos en el nodo MongoDB
