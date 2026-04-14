@@ -2,13 +2,98 @@
 
 Backend **FastAPI** + **PostgreSQL 16** (dos instancias) + **MongoDB 7**, con frontend **React + Vite**.
 
-## Inicio rapido
+## Requisitos
 
-1. `docker compose up -d`
-2. Copiar `.env.example` a `.env`
-3. Crear venv en `apps/backend`, instalar `requirements.txt`
-4. Ejecutar carga de datos unificada: `python scripts/data_load/load_all.py`
-5. `cd apps/backend && python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000`
+- Docker Desktop
+- Python 3.12+
+- Node.js 20+ (para el frontend)
+
+## Inicio rápido – backend distribuido (3 nodos + dashboard)
+
+> Este es el flujo recomendado para usar el backend distribuido completo y el dashboard en React.
+
+1. **Levantar las bases de datos**
+
+	Desde la raíz del repositorio:
+
+	```bash
+	docker compose up -d
+	```
+
+2. **Crear y activar el entorno virtual de backend**
+
+	```bash
+	cd apps/backend
+	python -m venv .venv
+	# Windows PowerShell
+	.venv\\Scripts\\Activate.ps1
+	# Luego instalar dependencias
+	pip install -r requirements.txt
+	```
+
+3. **Cargar los datos (vuelos, matrices, pasajeros, etc.)**
+
+	Con el venv activo, desde la **raíz** del repositorio:
+
+	```bash
+	python scripts/data_load/load_all.py
+	```
+
+4. **Arrancar los 3 nodos backend**
+
+	Con el mismo venv activo, aún en la raíz del repo:
+
+	```bash
+	python scripts/run/start_all_nodes.py
+	```
+
+	Puertos por defecto:
+
+	- NODE_1 → `http://127.0.0.1:8001`
+	- NODE_2 → `http://127.0.0.1:8002`
+	- NODE_3 → `http://127.0.0.1:8003`
+
+	Health check rápido (ejemplo):
+
+	- `http://127.0.0.1:8001/health`
+
+5. **Levantar el frontend (React + Vite)**
+
+	En otra terminal:
+
+	```bash
+	cd apps/frontend
+	npm install
+	npm run dev
+	```
+
+	Vite se levanta en `http://localhost:5173` y usa el proxy para apuntar a `NODE_1`:
+
+	- `/api` y `/health` → `http://127.0.0.1:8001`
+
+6. **Abrir la UI**
+
+	- Home base: `http://localhost:5173/`
+	- Dashboard de empresa: `http://localhost:5173/dashboard`
+
+	El dashboard consume los endpoints de `NODE_1` para:
+	- resumen operativo (`/api/v1/dashboard/summary`)
+	- lista de vuelos (`/api/v1/dashboard/flights`)
+	- detalle + asientos + pasajeros de un vuelo (`/api/v1/flights/{id}` y relacionados)
+
+## Modo simple – backend único en 8000 (opcional)
+
+Para pruebas rápidas sin los 3 nodos, también se puede levantar una única instancia de FastAPI:
+
+1. Seguir los pasos 1–3 anteriores (Docker, venv, `load_all.py`).
+2. Ejecutar:
+
+	```bash
+	cd apps/backend
+	python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+	```
+
+En este modo el backend responde en `http://127.0.0.1:8000`, pero el dashboard de React está configurado para hablar con `NODE_1` (`8001`), así que el flujo recomendado para la demo final es el de **3 nodos**.
 
 ## Documentacion
 

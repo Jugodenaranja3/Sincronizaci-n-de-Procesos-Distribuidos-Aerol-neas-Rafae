@@ -239,3 +239,42 @@ class TicketReceiptInfo(BaseModel):
 
     class Config:
         populate_by_name = True
+
+
+# ---------------------------------------------------------------------------
+# Dashboard analytics / fleet / sync metrics
+# ---------------------------------------------------------------------------
+
+
+class EntryCityAnalyticsItem(BaseModel):
+    entry_city: str = Field(alias="entryCity")
+    total_operations: int = Field(alias="totalOperations")
+
+    class Config:
+        populate_by_name = True
+
+
+class FleetAircraftInfo(BaseModel):
+    aircraft_id: UUID = Field(alias="aircraftId")
+    registration: str
+    fleet_id: Optional[str] = Field(default=None, alias="fleetId")
+    model_code: Optional[str] = Field(default=None, alias="modelCode")
+    model_name: Optional[str] = Field(default=None, alias="modelName")
+    economy_seat_count: Optional[int] = Field(default=None, alias="economySeatCount")
+    first_class_seat_count: Optional[int] = Field(default=None, alias="firstClassSeatCount")
+    active_flights: int = Field(alias="activeFlights")
+
+    class Config:
+        populate_by_name = True
+
+
+class SyncMetricsInfo(BaseModel):
+    total_events: int = Field(alias="totalEvents")
+    conflict_events: int = Field(alias="conflictEvents")
+    last_event_physical_timestamp_ms: Optional[int] = Field(
+        default=None, alias="lastEventPhysicalTimestampMs"
+    )
+
+    class Config:
+        populate_by_name = True
+

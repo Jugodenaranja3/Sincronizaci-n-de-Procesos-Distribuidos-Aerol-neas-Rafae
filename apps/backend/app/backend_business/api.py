@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session
 
 from .schemas import (
     DashboardSummaryInfo,
+    EntryCityAnalyticsItem,
     ErrorItem,
+    FleetAircraftInfo,
     FlightDashboardInfo,
     FlightDetail,
     FlightSummary,
@@ -25,6 +27,7 @@ from .schemas import (
     RouteSegmentInfo,
     RouteVariantInfo,
     SeatInfo,
+    SyncMetricsInfo,
     TicketInfo,
     TicketPurchaseCreate,
     TicketReceiptInfo,
@@ -1372,6 +1375,133 @@ def get_dashboard_flights(
     ]
     meta = ResponseMeta(total=len(items), page=None, pageSize=None)
     return ResponseEnvelope(success=True, message="Dashboard flights", data=items, meta=meta)
+
+
+@router.get(
+    "/dashboard/entry-city",
+    response_model=ResponseEnvelope[List[EntryCityAnalyticsItem]],
+)
+def get_entry_city_analytics(
+    limit: int = Query(default=10, ge=1, le=100),
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[List[EntryCityAnalyticsItem]]:
+    """Analytics básica por ciudad de compra (entryCity).
+
+    Agrega eventos distribuidos que llevan `entryCity` en su payload y cuenta
+    cuántas operaciones se originaron desde cada ciudad.
+    """
+    from sqlalchemy import text
+
+    # Usamos SQL nativo para aprovechar operadores JSONB de PostgreSQL.
+    sql = text(
+        """
+        SELECT payload_json->>'entryCity' AS entry_city,
+               COUNT(*) AS total_operations
+        FROM distributed_events
+        WHERE payload_json ? 'entryCity'
+        GROUP BY payload_json->>'entryCity'
+        ORDER BY COUNT(*) DESC
+        LIMIT :limit
+        """
+    )
+
+    rows = session.execute(sql, {"limit": limit}).all()
+    items = [
+        EntryCityAnalyticsItem(entryCity=row.entry_city, totalOperations=row.total_operations)
+        for row in rows
+    ]
+    meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+    return ResponseEnvelope(success=True, message="Entry-city analytics", data=items, meta=meta)
+
+
+@router.get(
+    "/dashboard/fleet",
+    response_model=ResponseEnvelope[List[FleetAircraftInfo]],
+)
+def get_fleet_overview(
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[List[FleetAircraftInfo]]:
+    """Resumen de flota: aviones, modelo y cantidad de vuelos asociados."""
+    from sqlalchemy import func
+    from ..backend_data.models import Aircraft as _Aircraft, AircraftModel as _AircraftModel, Flight as _Flight
+
+    stmt = (
+        select(
+            _Aircraft.id,
+            _Aircraft.registration,
+            _Aircraft.fleet_id,
+            _AircraftModel.code,
+            _AircraftModel.model_name,
+            _AircraftModel.economy_seat_count,
+            _AircraftModel.first_class_seat_count,
+            func.count(_Flight.id),
+        )
+        .join(_AircraftModel, _Aircraft.aircraft_model_id == _AircraftModel.id, isouter=True)
+        .join(_Flight, _Flight.aircraft_id == _Aircraft.id, isouter=True)
+        .group_by(
+            _Aircraft.id,
+            _Aircraft.registration,
+            _Aircraft.fleet_id,
+            _AircraftModel.code,
+            _AircraftModel.model_name,
+            _AircraftModel.economy_seat_count,
+            _AircraftModel.first_class_seat_count,
+        )
+        .order_by(_Aircraft.registration.asc())
+    )
+
+    rows = session.execute(stmt).all()
+    items: List[FleetAircraftInfo] = []
+    for (
+        aircraft_id,
+        registration,
+        fleet_id,
+        model_code,
+        model_name,
+        economy_seat_count,
+        first_class_seat_count,
+        active_flights,
+    ) in rows:
+        items.append(
+            FleetAircraftInfo(
+                aircraftId=aircraft_id,
+                registration=registration,
+                fleetId=fleet_id,
+                modelCode=model_code,
+                modelName=model_name,
+                economySeatCount=economy_seat_count,
+                firstClassSeatCount=first_class_seat_count,
+                activeFlights=active_flights or 0,
+            )
+        )
+
+    meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+    return ResponseEnvelope(success=True, message="Fleet overview", data=items, meta=meta)
+
+
+@router.get(
+    "/dashboard/sync-metrics",
+    response_model=ResponseEnvelope[SyncMetricsInfo],
+)
+def get_sync_metrics(
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[SyncMetricsInfo]:
+    """Métricas básicas de sincronización basadas en distributed_events locales."""
+    from sqlalchemy import func
+    from ..backend_data.models import DistributedEvent as _DistributedEvent
+
+    total_events = session.scalar(select(func.count(_DistributedEvent.id))) or 0
+    conflict_events = session.scalar(
+        select(func.count(_DistributedEvent.id)).where(_DistributedEvent.conflict_flag.is_(True))
+    ) or 0
+    last_ts = session.scalar(select(func.max(_DistributedEvent.physical_timestamp_ms)))
+
+    info = SyncMetricsInfo(
+        totalEvents=total_events,
+        conflictEvents=conflict_events,
+        lastEventPhysicalTimestampMs=last_ts,
+    )
+    return ResponseEnvelope(success=True, message="Sync metrics", data=info)
 
 
 # ---------------------------------------------------------------------------

@@ -6,8 +6,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": { target: "http://127.0.0.1:8000", changeOrigin: true },
-      "/health": { target: "http://127.0.0.1:8000", changeOrigin: true },
+      // Para el dashboard se recomienda apuntar a NODE_1 (8001) o NODE_2 (8002).
+      "/api": { target: "http://127.0.0.1:8001", changeOrigin: true },
+      "/health": { target: "http://127.0.0.1:8001", changeOrigin: true },
     },
   },
 });
