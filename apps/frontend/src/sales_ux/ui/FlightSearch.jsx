@@ -1,33 +1,69 @@
-import { useState } from "react";
-import { mockFlights, mockAirports } from "../api_state/mockData.js";
+import { useState, useEffect } from "react";
+import { countriesByContinent } from "../api_state/mockData.js";
+import { setApiBaseUrl, apiListAirports, apiSearchFlights } from "../../shared/api.js";
 import SeatMap from "./SeatMap.jsx";
 
 export default function FlightSearch() {
-  const [activeTab, setActiveTab] = useState("Reserva");
+  const [locale, setLocale] = useState("ES");
+  const [selectedContinent, setSelectedContinent] = useState("");
+  const [selectedCountry, setSelectedCountry] = useState(null);
+  const [showContinentDropdown, setShowContinentDropdown] = useState(false);
+  const [showCountryDropdown, setShowCountryDropdown] = useState(false);
   const [searchParams, setSearchParams] = useState({
     origin: "",
     destination: "",
-    departureDate: "",
-    returnDate: "",
-    passengers: 1,
-    class: "Económica"
+    departureDate: ""
   });
   const [results, setResults] = useState([]);
   const [searched, setSearched] = useState(false);
   const [selectedFlight, setSelectedFlight] = useState(null);
+  const [airports, setAirports] = useState([]);
+  const [loadingAirports, setLoadingAirports] = useState(false);
+  const [airportsError, setAirportsError] = useState("");
+
+  useEffect(() => {
+    const fetchAirports = async () => {
+      setLoadingAirports(true);
+      setAirportsError("");
+      const response = await apiListAirports();
+      if (response.success && Array.isArray(response.data)) {
+        const airportList = response.data.map((airport) => ({
+          code: airport.code,
+          cityName: airport.cityName,
+          countryCode: airport.countryCode,
+          utcOffsetMinutes: airport.utcOffsetMinutes,
+          isActive: airport.isActive,
+        }));
+        setAirports(airportList);
+      } else {
+        setAirports([]);
+        setAirportsError(response.errors?.[0]?.message || "No se pudieron cargar los aeropuertos.");
+      }
+      setLoadingAirports(false);
+    };
+
+    fetchAirports();
+  }, [selectedCountry]);
 
   const handleChange = (e) => {
     setSearchParams({ ...searchParams, [e.target.name]: e.target.value });
   };
 
-  const handleSearch = () => {
-    const filtered = mockFlights.filter(
-      (flight) =>
-        flight.origin.toLowerCase().includes(searchParams.origin.toLowerCase()) &&
-        flight.destination.toLowerCase().includes(searchParams.destination.toLowerCase()) &&
-        flight.class === searchParams.class
-    );
-    setResults(filtered);
+  const handleSearch = async () => {
+    if (!searchParams.origin || !searchParams.destination) return;
+
+    const response = await apiSearchFlights({
+      origin: searchParams.origin,
+      destination: searchParams.destination,
+      limit: 50,
+    });
+
+    if (response.success) {
+      setResults(response.data || []);
+    } else {
+      setResults([]);
+    }
+
     setSearched(true);
   };
 
@@ -39,8 +75,19 @@ export default function FlightSearch() {
     setSelectedFlight(null);
   };
 
+  const formatUtcTime = (utcMs) => {
+    if (!utcMs) return "N/A";
+    const date = new Date(utcMs);
+    return date.toLocaleString("es-ES", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  };
+
   if (selectedFlight) {
-    return <SeatMap flightId={selectedFlight.id} onBack={handleBackToSearch} />;
+    return <SeatMap flightId={selectedFlight.id} onBack={handleBackToSearch} selectedCountry={selectedCountry} />;
   }
 
   return (
@@ -55,27 +102,94 @@ export default function FlightSearch() {
         </div>
 
         <nav className="topnav">
-          <span className="locale-pill">ES</span>
-          <span className="country-pill">BOLIVIA ▾</span>
+          <select 
+            value={locale} 
+            onChange={(e) => setLocale(e.target.value)}
+            style={{
+              padding: "0.4rem 0.6rem",
+              borderRadius: "4px",
+              border: "1px solid var(--primary)",
+              backgroundColor: "white",
+              color: "var(--primary)",
+              fontWeight: "600",
+              cursor: "pointer",
+              fontSize: "0.9rem"
+            }}
+          >
+            <option value="ES">Español</option>
+            <option value="EN">English</option>
+          </select>
+          <div className="country-selector">
+            <span 
+              className="country-pill" 
+              onClick={() => setShowContinentDropdown(!showContinentDropdown)}
+              style={{ cursor: 'pointer' }}
+            >
+              {selectedContinent || "Seleccionar Continente"} ▾
+            </span>
+            {showContinentDropdown && (
+              <div className="country-dropdown">
+                {Object.keys(countriesByContinent).map((continent) => (
+                  <div
+                    key={continent}
+                    className="country-option"
+                    onClick={() => {
+                      setSelectedContinent(continent);
+                      setSelectedCountry(null);
+                      setShowContinentDropdown(false);
+                      setShowCountryDropdown(true);
+                    }}
+                  >
+                    {continent}
+                  </div>
+                ))}
+              </div>
+            )}
+            {selectedContinent && (
+              <>
+                <span 
+                  className="country-pill" 
+                  onClick={() => setShowCountryDropdown(!showCountryDropdown)}
+                  style={{ cursor: 'pointer', marginLeft: '0.5rem' }}
+                >
+                  {selectedCountry ? selectedCountry.name : "Seleccionar País"} ▾
+                </span>
+                {showCountryDropdown && (
+                  <div className="country-dropdown">
+                    {countriesByContinent[selectedContinent].map((country) => (
+                      <div
+                        key={country.code}
+                        className="country-option"
+                        onClick={() => {
+                          setSelectedCountry(country);
+                          setApiBaseUrl(country.node);
+                          setShowCountryDropdown(false);
+                        }}
+                      >
+                        <span>{country.flag}</span>
+                        <span>{country.name}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
           <a href="#">Viajes</a>
           <a href="#">Elévate</a>
           <a href="#">Centro de Ayuda</a>
         </nav>
       </header>
 
-      <section className="search-card-wrapper">
+      <section className="search-card-wrapper" style={{ marginTop: "3rem" }}>
         <div className="search-card">
           <div className="search-tabs">
-            {["Reserva", "Cambia tu vuelo", "Iniciar Check-in", "Estado de vuelo"].map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                className={`search-tab ${activeTab === tab ? "active" : ""}`}
-                onClick={() => setActiveTab(tab)}
-              >
-                {tab}
-              </button>
-            ))}
+            <button
+              type="button"
+              className="search-tab active"
+            >
+              Compra
+            </button>
           </div>
 
           <div className="search-grid">
@@ -88,10 +202,15 @@ export default function FlightSearch() {
                 onChange={handleChange}
                 className="input-field"
               >
-                <option value="">Selecciona origen</option>
-                {mockAirports.map((airport) => (
-                  <option key={airport.code} value={airport.fullName}>
-                    {airport.fullName}
+                <option value="">
+                  {loadingAirports ? "Cargando aeropuertos..." : "Selecciona origen"}
+                </option>
+                {airports.length === 0 && !loadingAirports && selectedCountry && (
+                  <option value="" disabled>No hay aeropuertos disponibles</option>
+                )}
+                {airports.map((airport) => (
+                  <option key={airport.code} value={airport.code}>
+                    {airport.code} — {airport.cityName}
                   </option>
                 ))}
               </select>
@@ -106,17 +225,28 @@ export default function FlightSearch() {
                 onChange={handleChange}
                 className="input-field"
               >
-                <option value="">Selecciona destino</option>
-                {mockAirports.map((airport) => (
-                  <option key={airport.code} value={airport.fullName}>
-                    {airport.fullName}
+                <option value="">
+                  {loadingAirports ? "Cargando aeropuertos..." : "Selecciona destino"}
+                </option>
+                {airports.length === 0 && !loadingAirports && selectedCountry && (
+                  <option value="" disabled>No hay aeropuertos disponibles</option>
+                )}
+                {airports.map((airport) => (
+                  <option key={airport.code} value={airport.code}>
+                    {airport.code} — {airport.cityName}
                   </option>
                 ))}
               </select>
             </div>
 
+            {airports.length === 0 && !loadingAirports && (
+              <div style={{ fontSize: '0.85rem', color: '#666', marginTop: '0.5rem' }}>
+                {airportsError || "No se han cargado aeropuertos. Selecciona un país y espera a que termine la carga."}
+              </div>
+            )}
+
             <div className="field-block">
-              <label htmlFor="departureDate">Salida</label>
+              <label htmlFor="departureDate">Fecha de vuelo</label>
               <input
                 id="departureDate"
                 name="departureDate"
@@ -128,53 +258,16 @@ export default function FlightSearch() {
             </div>
 
             <div className="field-block">
-              <label htmlFor="returnDate">Regreso</label>
-              <input
-                id="returnDate"
-                name="returnDate"
-                type="date"
-                value={searchParams.returnDate}
-                onChange={handleChange}
-                className="input-field"
-              />
-            </div>
-          </div>
-
-          <div className="search-grid" style={{ marginTop: "1rem" }}>
-            <div className="field-block">
-              <label htmlFor="passengers">Pasajeros</label>
-              <input
-                id="passengers"
-                name="passengers"
-                type="number"
-                min="1"
-                value={searchParams.passengers}
-                onChange={handleChange}
-                className="input-field"
-              />
-            </div>
-            <div className="field-block">
-              <label htmlFor="class">Clase</label>
-              <select
-                id="class"
-                name="class"
-                value={searchParams.class}
-                onChange={handleChange}
-                className="input-field"
+              <label>&nbsp;</label>
+              <button
+                type="button"
+                className="button-primary"
+                onClick={handleSearch}
+                disabled={!searchParams.origin || !searchParams.destination || airports.length === 0}
               >
-                <option value="Económica">Económica</option>
-                <option value="Primera Clase">Primera Clase</option>
-              </select>
+                Buscar vuelo
+              </button>
             </div>
-          </div>
-
-          <div className="cta-row">
-            <div className="passenger-summary">
-              {searchParams.class} | {searchParams.passengers} Adulto{searchParams.passengers > 1 ? "s" : ""}
-            </div>
-            <button type="button" className="button-primary" onClick={handleSearch}>
-              Buscar vuelo
-            </button>
           </div>
         </div>
       </section>
@@ -189,22 +282,35 @@ export default function FlightSearch() {
             results.map((flight) => (
               <article key={flight.id} className="result-card">
                 <div className="result-header">
-                  <div>
-                    <h3>{flight.flightNumber} • {flight.airline}</h3>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.5rem' }}>
+                      <h3 style={{ margin: 0 }}>{flight.flightCode}</h3>
+                      <span style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '0.5rem',
+                        color: '#555',
+                        fontSize: '0.9rem',
+                      }}>
+                        {flight.status || 'Status desconocido'}
+                      </span>
+                    </div>
                     <div className="result-meta">
-                      <span><strong>{flight.origin}</strong> → {flight.destination}</span>
-                      <span>Salida {flight.departureTime} · Llegada {flight.arrivalTime}</span>
+                      <span><strong>{flight.originAirportCode}</strong> → {flight.destinationAirportCode}</span>
+                      <span>Salida {formatUtcTime(flight.scheduledDepartureUtcMs)}</span>
                     </div>
                   </div>
                   <div style={{ textAlign: "right" }}>
-                    <p style={{ margin: 0, fontSize: "1.75rem", fontWeight: 700, color: "var(--primary)" }}>${flight.price.toLocaleString()}</p>
-                    <small style={{ color: "var(--muted)" }}>{flight.duration}</small>
+                    <p style={{ margin: 0, fontSize: "1.25rem", fontWeight: 700, color: "var(--primary)" }}>
+                      {flight.status === 'CANCELLED' ? 'Cancelado' : 'Disponible'}
+                    </p>
+                    <small style={{ color: "var(--muted)" }}>{flight.status || 'Estado de vuelo'}</small>
                   </div>
                 </div>
 
                 <div className="result-meta" style={{ marginTop: "1rem" }}>
-                  <span>Clase: {flight.class}</span>
-                  <span>Asientos disponibles: {flight.seatsAvailable}</span>
+                  <span>Vuelo: {flight.flightCode}</span>
+                  <span>Estado: {flight.status || 'N/A'}</span>
                 </div>
 
                 <div className="result-actions">

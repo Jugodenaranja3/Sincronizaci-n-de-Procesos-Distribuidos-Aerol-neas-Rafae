@@ -10,6 +10,7 @@ from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
 from .schemas import (
+    AirportInfo,
     DashboardSummaryInfo,
     ErrorItem,
     FlightDashboardInfo,
@@ -45,7 +46,7 @@ from .mongo_services import (
 #heriberto vargas
 from ..settings import get_config
 from ..backend_data.database import get_session_factory, get_optional_db_session
-from ..backend_data.models import Flight, Passenger, Reservation, RouteEdge, Seat, Ticket
+from ..backend_data.models import Airport, Flight, Passenger, Reservation, RouteEdge, Seat, Ticket
 from ..backend_data.repositories.event_persistence import persist_distributed_event
 from ..backend_data.seat_state_utils import update_flight_seat_counters
 from ..backend_data.time_utils import utc_now_ms
@@ -249,6 +250,44 @@ def get_flight_detail(
 
 
 @router.get(
+    "/airports",
+    response_model=ResponseEnvelope[list[AirportInfo]],
+)
+def list_airports(
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[list[AirportInfo]]:
+    """List airports registered in the database."""
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        return ResponseEnvelope(
+            success=False,
+            message="Airports are not available from Mongo node",
+            data=[],
+            errors=[ErrorItem(code="UNSUPPORTED_NODE", message="Airport list is available only from PostgreSQL nodes.")],
+        )
+
+    airports = session.scalars(
+        select(Airport).where(Airport.is_active == True).order_by(Airport.code)
+    ).all()
+
+    items = [
+        AirportInfo(
+            code=a.code,
+            cityName=a.city_name,
+            countryCode=a.country_code,
+            utcOffsetMinutes=a.utc_offset_minutes,
+            isActive=a.is_active,
+        )
+        for a in airports
+    ]
+
+    meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+    return ResponseEnvelope(success=True, message="Airport list", data=items, meta=meta)
+
+
+@router.get(
     "/flights/{flight_id}/seats",
     response_model=ResponseEnvelope[list[SeatInfo]],
 )
@@ -405,6 +444,14 @@ def create_reservation(
     - El asiento debe estar en estado AVAILABLE.
     - Si el pasajero no existe, se crea por pasaporte.
     """
+
+    # Validar entryNodeId
+    if payload.entry_node_id and payload.entry_node_id not in ["NODE_1", "NODE_2"]:
+        return ResponseEnvelope(
+            success=False,
+            message="Invalid entry node",
+            errors=[ErrorItem(code="INVALID_ENTRY_NODE", message="Entry node must be NODE_1 or NODE_2")],
+        )
 
     cfg = get_config()
 
@@ -1068,6 +1115,14 @@ def purchase_ticket(
     - Si está AVAILABLE o RESERVED por el mismo pasajero, se genera un ticket PAID
       y el asiento pasa a SOLD.
     """
+
+    # Validar entryNodeId
+    if payload.entry_node_id and payload.entry_node_id not in ["NODE_1", "NODE_2"]:
+        return ResponseEnvelope(
+            success=False,
+            message="Invalid entry node",
+            errors=[ErrorItem(code="INVALID_ENTRY_NODE", message="Entry node must be NODE_1 or NODE_2")],
+        )
 
     cfg = get_config()
 

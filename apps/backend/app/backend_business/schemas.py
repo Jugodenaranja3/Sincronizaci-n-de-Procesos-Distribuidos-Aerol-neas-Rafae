@@ -57,6 +57,17 @@ class FlightDetail(FlightSummary):
         populate_by_name = True
 
 
+class AirportInfo(BaseModel):
+    code: str
+    city_name: str = Field(alias="cityName")
+    country_code: str = Field(alias="countryCode")
+    utc_offset_minutes: int = Field(alias="utcOffsetMinutes")
+    is_active: bool = Field(alias="isActive")
+
+    class Config:
+        populate_by_name = True
+
+
 class SeatInfo(BaseModel):
     id: UUID
     seat_number: str = Field(alias="seatNumber")
