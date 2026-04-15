@@ -29,12 +29,20 @@ Public entry points:
 from __future__ import annotations
 
 import csv
+import uuid
 from pathlib import Path
 
 from pymongo import ASCENDING, DESCENDING
 
 from .csv_load import _csv_fieldnames, _norm_row, practica_row_dep_utc_ms
-from config.app_settings import PRACTICA_MAP_AIRCRAFT_ID_TO_REGISTRATION
+from config.app_settings import (
+    PRACTICA_MAP_AIRCRAFT_ID_TO_REGISTRATION,
+    DEFAULT_ECONOMY_ROWS,
+    DEFAULT_FIRST_CLASS_ROWS,
+    DEFAULT_SEATS_PER_ROW,
+    INITIAL_SOLD_PERCENTAGE,
+    INITIAL_RESERVED_PERCENTAGE,
+)
 from .database import get_mongo_db
 from .time_utils import parse_iso_to_utc_ms, utc_now_ms
 
@@ -193,6 +201,7 @@ def _read_flights_docs(path: Path) -> list[dict]:
                 reg = (f"AID-{aid}" if aid else None) if PRACTICA_MAP_AIRCRAFT_ID_TO_REGISTRATION else None
                 docs.append(
                     {
+                        "_id": str(uuid.uuid4()),
                         "flightCode": f"ARP{idx:07d}",
                         "scheduledDepartureDateTimeUtcMs": dep_ms,
                         "originAirportCode": origin,
@@ -218,6 +227,7 @@ def _read_flights_docs(path: Path) -> list[dict]:
                 reg = r.get("aircraftRegistration") or ""
                 docs.append(
                     {
+                        "_id": str(uuid.uuid4()),
                         "flightCode": code,
                         "scheduledDepartureDateTimeUtcMs": dep_ms,
                         "originAirportCode": origin,
@@ -239,6 +249,98 @@ def _matrix_pairs(path: Path) -> list[dict]:
             if o and d and v not in (None, ""):
                 out.append({"originAirportCode": o, "destinationAirportCode": d, "value": int(float(v))})
     return out
+
+
+
+def seed_mongo_seats_for_flights(
+    *,
+    max_flights: int | None,
+    seed: int = 42,
+) -> int:
+    """
+    Seed seat documents in MongoDB for the first N flights ordered by
+    scheduledDepartureDateTimeUtcMs ascending.
+
+    This mirrors the PostgreSQL seat seeding strategy:
+    - uses DEFAULT_ECONOMY_ROWS, DEFAULT_FIRST_CLASS_ROWS, DEFAULT_SEATS_PER_ROW
+    - applies INITIAL_SOLD_PERCENTAGE and INITIAL_RESERVED_PERCENTAGE
+    - skips flights that already have seat documents
+    """
+    import random
+    import string
+    import uuid
+
+    db = get_mongo_db()
+    rng = random.Random(seed)
+
+    cursor = db[COLL_FLIGHTS].find({}).sort("scheduledDepartureDateTimeUtcMs", 1)
+    if max_flights is not None:
+        cursor = cursor.limit(max_flights)
+
+    flights = list(cursor)
+    total_inserted = 0
+
+    for flight in flights:
+        flight_id = flight["_id"]
+
+        existing = db[COLL_SEATS].find_one({"flightId": flight_id})
+        if existing is not None:
+            continue
+
+        econ_rows = DEFAULT_ECONOMY_ROWS
+        first_rows = DEFAULT_FIRST_CLASS_ROWS
+        per_row = DEFAULT_SEATS_PER_ROW
+
+        labels: list[tuple[str, str]] = []
+
+        for r in range(1, econ_rows + 1):
+            for c in range(per_row):
+                labels.append((f"{r}{string.ascii_uppercase[c]}", "ECONOMY"))
+
+        base_r = econ_rows
+        for r in range(1, first_rows + 1):
+            for c in range(per_row):
+                labels.append((f"{base_r + r}{string.ascii_uppercase[c]}", "FIRST"))
+
+        seats: list[dict] = []
+        for seat_number, seat_class in labels:
+            seats.append(
+                {
+                    "_id": str(uuid.uuid4()),
+                    "flightId": flight_id,
+                    "seatNumber": seat_number,
+                    "seatClass": seat_class,
+                    "seatState": "AVAILABLE",
+                    "currentPassengerId": "",
+                    "currentReservationId": "",
+                    "currentTicketId": "",
+                    "version": 0,
+                    "lastStateChangedAtUtcMs": 0,
+                    "lastStateChangedByNodeId": "NODE_3",
+                }
+            )
+
+        n = len(seats)
+        sold_n = max(0, min(n, round(n * INITIAL_SOLD_PERCENTAGE / 100)))
+        rem = n - sold_n
+        res_n = max(0, min(rem, round(n * INITIAL_RESERVED_PERCENTAGE / 100)))
+
+        idx = list(range(n))
+        rng.shuffle(idx)
+        sold_idx = set(idx[:sold_n])
+        res_idx = set(idx[sold_n : sold_n + res_n])
+
+        for i, seat in enumerate(seats):
+            if i in sold_idx:
+                seat["seatState"] = "SOLD"
+            elif i in res_idx:
+                seat["seatState"] = "RESERVED"
+
+        if seats:
+            db[COLL_SEATS].insert_many(seats)
+            total_inserted += len(seats)
+
+    return total_inserted
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +398,10 @@ def seed_mongo_from_inputs(
                     db[coll].insert_many(pairs)
                 counts[coll] = len(pairs)
                 matrices_loaded += len(pairs)
+
+    # Load seats for the first N flights (same configurable idea as PostgreSQL)
+    seats_loaded = seed_mongo_seats_for_flights(max_flights=2000)
+    counts[COLL_SEATS] = seats_loaded
 
     counts["matrices_total"] = matrices_loaded
     counts["seededAtUtcMs"] = utc_now_ms()

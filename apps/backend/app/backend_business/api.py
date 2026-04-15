@@ -10,6 +10,7 @@ from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
 from .schemas import (
+    AirportInfo,
     DashboardSummaryInfo,
     EntryCityAnalyticsItem,
     ErrorItem,
@@ -33,8 +34,22 @@ from .schemas import (
     TicketReceiptInfo,
 )
 from .services import FlightService, RouteService
-from ..backend_data.database import get_session_factory
-from ..backend_data.models import Flight, Passenger, Reservation, RouteEdge, Seat, Ticket
+from .mongo_services import (
+    MongoFlightService,
+    MongoPassengerService,
+    MongoRouteService,
+    MongoReservationService,
+    MongoTicketService,
+    MongoRefundService,
+    MongoFlightPassengerService,
+    MongoTicketReceiptService,
+    MongoDashboardService,
+)
+#heriberto vargas
+#heriberto vargas
+from ..settings import get_config
+from ..backend_data.database import get_session_factory, get_optional_db_session
+from ..backend_data.models import Airport, Flight, Passenger, Reservation, RouteEdge, Seat, Ticket
 from ..backend_data.repositories.event_persistence import persist_distributed_event
 from ..backend_data.seat_state_utils import update_flight_seat_counters
 from ..backend_data.time_utils import utc_now_ms
@@ -127,7 +142,7 @@ def search_flights(
     origin: str | None = Query(default=None, description="Código IATA de aeropuerto origen"),
     destination: str | None = Query(default=None, description="Código IATA de aeropuerto destino"),
     limit: int = Query(default=50, ge=1, le=200),
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[list[FlightSummary]]:
     """Búsqueda simple de vuelos por origen/destino.
 
@@ -135,20 +150,38 @@ def search_flights(
     el número de resultados para evitar respuestas enormes.
     """
 
-    service = FlightService(session)
-    flights = service.search_flights(origin=origin, destination=destination, limit=limit)
+    cfg = get_config()
 
-    items: list[FlightSummary] = [
-        FlightSummary(
-            id=f.id,
-            flightCode=f.flight_code,
-            originAirportCode=f.origin_airport_code,
-            destinationAirportCode=f.destination_airport_code,
-            scheduledDepartureUtcMs=f.scheduled_departure_utc_ms,
-            status=f.status,
-        )
-        for f in flights
-    ]
+    if cfg.node_id == "NODE_3":
+        service = MongoFlightService()
+        flights = service.search_flights(origin=origin, destination=destination, limit=limit)
+
+        items: list[FlightSummary] = [
+            FlightSummary(
+                id=str(f["_id"]),
+                flightCode=f.get("flightCode", ""),
+                originAirportCode=f.get("originAirportCode", ""),
+                destinationAirportCode=f.get("destinationAirportCode", ""),
+                scheduledDepartureUtcMs=f.get("scheduledDepartureDateTimeUtcMs", 0),
+                status=f.get("status", ""),
+            )
+            for f in flights
+        ]
+    else:
+        service = FlightService(session)
+        flights = service.search_flights(origin=origin, destination=destination, limit=limit)
+
+        items: list[FlightSummary] = [
+            FlightSummary(
+                id=f.id,
+                flightCode=f.flight_code,
+                originAirportCode=f.origin_airport_code,
+                destinationAirportCode=f.destination_airport_code,
+                scheduledDepartureUtcMs=f.scheduled_departure_utc_ms,
+                status=f.status,
+            )
+            for f in flights
+        ]
 
     meta = ResponseMeta(total=len(items), page=None, pageSize=None)
     return ResponseEnvelope(success=True, message="Flights found", data=items, meta=meta)
@@ -160,36 +193,101 @@ def search_flights(
 )
 def get_flight_detail(
     flight_id: UUID,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[FlightDetail]:
     """Detalle de un vuelo por ID (UUID)."""
 
-    service = FlightService(session)
-    flight = service.get_flight(flight_id)
-    if not flight:
-        raise HTTPException(status_code=404, detail="Flight not found")
+    cfg = get_config()
 
-    detail = FlightDetail(
-        id=flight.id,
-        flightCode=flight.flight_code,
-        originAirportCode=flight.origin_airport_code,
-        destinationAirportCode=flight.destination_airport_code,
-        scheduledDepartureUtcMs=flight.scheduled_departure_utc_ms,
-        status=flight.status,
-        aircraftId=flight.aircraft_id,
-        aircraftRegistration=flight.aircraft_registration,
-        aircraftFleetId=flight.aircraft_fleet_id,
-        economySeatsTotal=flight.economy_seats_total,
-        firstClassSeatsTotal=flight.first_class_seats_total,
-        economySeatsAvailable=flight.economy_seats_available,
-        firstClassSeatsAvailable=flight.first_class_seats_available,
-        economySeatsSold=flight.economy_seats_sold,
-        firstClassSeatsSold=flight.first_class_seats_sold,
-        economySeatsReserved=flight.economy_seats_reserved,
-        firstClassSeatsReserved=flight.first_class_seats_reserved,
-    )
+    if cfg.node_id == "NODE_3":
+        service = MongoFlightService()
+        flight = service.get_flight(str(flight_id))
+        if not flight:
+            raise HTTPException(status_code=404, detail="Flight not found")
 
+        detail = FlightDetail(
+            id=flight["_id"],
+            flightCode=flight.get("flightCode", ""),
+            originAirportCode=flight.get("originAirportCode", ""),
+            destinationAirportCode=flight.get("destinationAirportCode", ""),
+            scheduledDepartureUtcMs=flight.get("scheduledDepartureDateTimeUtcMs", 0),
+            status=flight.get("status", ""),
+            aircraftId=None,
+            aircraftRegistration=flight.get("aircraftRegistration"),
+            aircraftFleetId=flight.get("aircraftFleetId"),
+            economySeatsTotal=None,
+            firstClassSeatsTotal=None,
+            economySeatsAvailable=None,
+            firstClassSeatsAvailable=None,
+            economySeatsSold=None,
+            firstClassSeatsSold=None,
+            economySeatsReserved=None,
+            firstClassSeatsReserved=None,
+        )
+    else:
+        service = FlightService(session)
+        flight = service.get_flight(flight_id)
+        if not flight:
+            raise HTTPException(status_code=404, detail="Flight not found")
+
+        detail = FlightDetail(
+            id=flight.id,
+            flightCode=flight.flight_code,
+            originAirportCode=flight.origin_airport_code,
+            destinationAirportCode=flight.destination_airport_code,
+            scheduledDepartureUtcMs=flight.scheduled_departure_utc_ms,
+            status=flight.status,
+            aircraftId=flight.aircraft_id,
+            aircraftRegistration=flight.aircraft_registration,
+            aircraftFleetId=flight.aircraft_fleet_id,
+            economySeatsTotal=flight.economy_seats_total,
+            firstClassSeatsTotal=flight.first_class_seats_total,
+            economySeatsAvailable=flight.economy_seats_available,
+            firstClassSeatsAvailable=flight.first_class_seats_available,
+            economySeatsSold=flight.economy_seats_sold,
+            firstClassSeatsSold=flight.first_class_seats_sold,
+            economySeatsReserved=flight.economy_seats_reserved,
+            firstClassSeatsReserved=flight.first_class_seats_reserved,
+        )
     return ResponseEnvelope(success=True, message="Flight detail", data=detail)
+
+
+@router.get(
+    "/airports",
+    response_model=ResponseEnvelope[list[AirportInfo]],
+)
+def list_airports(
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[list[AirportInfo]]:
+    """List airports registered in the database."""
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        return ResponseEnvelope(
+            success=False,
+            message="Airports are not available from Mongo node",
+            data=[],
+            errors=[ErrorItem(code="UNSUPPORTED_NODE", message="Airport list is available only from PostgreSQL nodes.")],
+        )
+
+    airports = session.scalars(
+        select(Airport).where(Airport.is_active == True).order_by(Airport.code)
+    ).all()
+
+    items = [
+        AirportInfo(
+            code=a.code,
+            cityName=a.city_name,
+            countryCode=a.country_code,
+            utcOffsetMinutes=a.utc_offset_minutes,
+            isActive=a.is_active,
+        )
+        for a in airports
+    ]
+
+    meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+    return ResponseEnvelope(success=True, message="Airport list", data=items, meta=meta)
 
 
 @router.get(
@@ -198,29 +296,47 @@ def get_flight_detail(
 )
 def get_flight_seats(
     flight_id: UUID,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[list[SeatInfo]]:
     """Mapa de asientos de un vuelo.
 
     Devuelve la lista plana de asientos con número, clase y estado actual.
     """
 
-    service = FlightService(session)
-    # Verificar que el vuelo exista (y devolver 404 si no)
-    flight = service.get_flight(flight_id)
-    if not flight:
-        raise HTTPException(status_code=404, detail="Flight not found")
+    cfg = get_config()
 
-    seats = service.list_seats_for_flight(flight_id)
-    items: list[SeatInfo] = [
-        SeatInfo(
-            id=s.id,
-            seatNumber=s.seat_number,
-            seatClass=s.seat_class,
-            seatState=s.seat_state,
-        )
-        for s in seats
-    ]
+    if cfg.node_id == "NODE_3":
+        service = MongoFlightService()
+        flight = service.get_flight(str(flight_id))
+        if not flight:
+            raise HTTPException(status_code=404, detail="Flight not found")
+
+        seats = service.list_seats_for_flight(str(flight_id))
+        items: list[SeatInfo] = [
+            SeatInfo(
+                id=s["_id"],
+                seatNumber=s.get("seatNumber", ""),
+                seatClass=s.get("seatClass", ""),
+                seatState=s.get("seatState", ""),
+            )
+            for s in seats
+        ]
+    else:
+        service = FlightService(session)
+        flight = service.get_flight(flight_id)
+        if not flight:
+            raise HTTPException(status_code=404, detail="Flight not found")
+
+        seats = service.list_seats_for_flight(flight_id)
+        items: list[SeatInfo] = [
+            SeatInfo(
+                id=s.id,
+                seatNumber=s.seat_number,
+                seatClass=s.seat_class,
+                seatState=s.seat_state,
+            )
+            for s in seats
+        ]
 
     meta = ResponseMeta(total=len(items), page=None, pageSize=None)
     return ResponseEnvelope(success=True, message="Flight seats", data=items, meta=meta)
@@ -233,7 +349,7 @@ def get_flight_seats(
 def get_optimal_routes(
     origin: str = Query(..., description="Código IATA de aeropuerto origen"),
     destination: str = Query(..., description="Código IATA de aeropuerto destino"),
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[OptimalRoutesInfo]:
     """Calcular rutas óptimas entre dos aeropuertos.
 
@@ -241,7 +357,13 @@ def get_optimal_routes(
     cuando sea posible: por menor costo y por menor tiempo.
     """
 
-    service = RouteService(session)
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoRouteService()
+    else:
+        service = RouteService(session)
+
     result = service.compute_optimal_routes(origin, destination)
     if result is None:
         return ResponseEnvelope(
@@ -262,21 +384,30 @@ def get_optimal_routes(
         total_cost = 0
         total_first_class_cost = 0
         total_time = 0
+
         for i in range(len(path) - 1):
             o = path[i]
             d = path[i + 1]
             edge = by_pair.get((o, d))
             if edge is None:
                 continue
+
             segments.append(
                 RouteSegmentInfo(
                     originAirportCode=o,
                     destinationAirportCode=d,
                 )
             )
-            total_cost += int(edge.economy_base_cost)
-            total_first_class_cost += int(edge.first_class_base_cost)
-            total_time += int(edge.duration_minutes or 0)
+
+            if cfg.node_id == "NODE_3":
+                total_cost += int(edge.get("economyBaseCost", 0) or 0)
+                total_first_class_cost += int(edge.get("firstClassBaseCost", 0) or 0)
+                total_time += int(edge.get("durationMinutes", 0) or 0)
+            else:
+                total_cost += int(edge.economy_base_cost)
+                total_first_class_cost += int(edge.first_class_base_cost)
+                total_time += int(edge.duration_minutes or 0)
+
         return RouteVariantInfo(
             criterion=criterion,
             totalCost=total_cost,
@@ -306,7 +437,7 @@ def get_optimal_routes(
 )
 def create_reservation(
     payload: ReservationCreate,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[ReservationInfo]:
     """Crear una reserva de asiento.
 
@@ -316,6 +447,60 @@ def create_reservation(
     - El asiento debe estar en estado AVAILABLE.
     - Si el pasajero no existe, se crea por pasaporte.
     """
+
+    # Validar entryNodeId
+    if payload.entry_node_id and payload.entry_node_id not in ["NODE_1", "NODE_2"]:
+        return ResponseEnvelope(
+            success=False,
+            message="Invalid entry node",
+            errors=[ErrorItem(code="INVALID_ENTRY_NODE", message="Entry node must be NODE_1 or NODE_2")],
+        )
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoReservationService()
+        result, error_code = service.create_reservation(
+            flight_id=str(payload.flight_id),
+            seat_number=payload.seat_number,
+            passport_number=payload.passport_number,
+            full_name=payload.full_name,
+            email=payload.email,
+        )
+
+        if error_code == "SEAT_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat not found",
+                errors=[ErrorItem(code="SEAT_NOT_FOUND", message="Seat does not exist for this flight")],
+            )
+
+        if error_code == "SEAT_NOT_AVAILABLE":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat not available",
+                errors=[ErrorItem(code="SEAT_NOT_AVAILABLE", message="Seat is not AVAILABLE")],
+            )
+
+        if error_code == "RESERVATION_EXISTS":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat already reserved",
+                errors=[ErrorItem(code="RESERVATION_EXISTS", message="There is already a reservation for this seat.")],
+            )
+
+        reservation = result["reservation"]
+        seat = result["seat"]
+
+        info = ReservationInfo(
+            id=reservation["_id"],
+            flightId=reservation["flightId"],
+            seatId=reservation["seatId"],
+            seatNumber=seat["seatNumber"],
+            reservationStatus=reservation["reservationStatus"],
+        )
+
+        return ResponseEnvelope(success=True, message="Seat reserved", data=info)
 
     # Verificar vuelo
     flight: Flight | None = session.get(Flight, payload.flight_id)
@@ -498,7 +683,7 @@ def create_reservation(
 )
 def cancel_reservation(
     reservation_id: UUID,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[ReservationInfo]:
     """Cancelar una reserva de asiento.
 
@@ -508,6 +693,76 @@ def cancel_reservation(
     - Si el asiento está SOLD, tampoco se libera (flujo de refund va por otro endpoint).
     - Si todo es válido, la reserva pasa a CANCELLED y el asiento vuelve a AVAILABLE.
     """
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoReservationService()
+        result, error_code = service.cancel_reservation(
+            reservation_id=str(reservation_id),
+        )
+
+        if error_code == "RESERVATION_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Reservation not found",
+                errors=[
+                    ErrorItem(
+                        code="RESERVATION_NOT_FOUND",
+                        message="Reservation does not exist",
+                    )
+                ],
+            )
+
+        if error_code == "SEAT_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat not found for reservation",
+                errors=[
+                    ErrorItem(
+                        code="SEAT_NOT_FOUND",
+                        message="Seat associated to reservation does not exist",
+                    )
+                ],
+            )
+
+        if error_code == "RESERVATION_NOT_ACTIVE":
+            return ResponseEnvelope(
+                success=False,
+                message="Reservation is not active",
+                errors=[
+                    ErrorItem(
+                        code="RESERVATION_NOT_ACTIVE",
+                        message="Only ACTIVE reservations can be cancelled.",
+                    )
+                ],
+            )
+
+        if error_code == "SEAT_SOLD":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat already sold",
+                errors=[
+                    ErrorItem(
+                        code="SEAT_SOLD",
+                        message="Cannot cancel reservation because seat is SOLD.",
+                    )
+                ],
+            )
+
+        reservation = result["reservation"]
+        seat = result["seat"]
+
+        info = ReservationInfo(
+            id=reservation["_id"],
+            flightId=reservation["flightId"],
+            seatId=reservation["seatId"],
+            seatNumber=seat["seatNumber"],
+            reservationStatus=reservation["reservationStatus"],
+        )
+
+        return ResponseEnvelope(success=True, message="Reservation cancelled", data=info)
+
 
     reservation: Reservation | None = session.get(Reservation, reservation_id)
     if not reservation:
@@ -671,28 +926,49 @@ def cancel_reservation(
 )
 def get_passenger_by_passport(
     passport_number: str = Query(..., alias="passportNumber"),
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[PassengerInfo]:
     """Buscar pasajero por número de pasaporte."""
 
-    stmt: Select[tuple[Passenger]] = select(Passenger).where(Passenger.passport_number == passport_number)
-    passenger: Passenger | None = session.scalars(stmt).first()
+    cfg = get_config()
 
-    if not passenger:
-        return ResponseEnvelope(
-            success=False,
-            message="Passenger not found",
-            errors=[ErrorItem(code="PASSENGER_NOT_FOUND", message="Passenger does not exist")],
+    if cfg.node_id == "NODE_3":
+        service = MongoPassengerService()
+        passenger = service.find_by_passport(passport_number)
+        if not passenger:
+            return ResponseEnvelope(
+                success=False,
+                message="Passenger not found",
+                errors=[ErrorItem(code="PASSENGER_NOT_FOUND", message="Passenger does not exist")],
+            )
+
+        info = PassengerInfo(
+            id=passenger["_id"],
+            passportNumber=passenger.get("passportNumber", ""),
+            fullName=passenger.get("fullName", ""),
+            email=passenger.get("email"),
+        )
+    else:
+        stmt: Select[tuple[Passenger]] = select(Passenger).where(Passenger.passport_number == passport_number)
+        passenger: Passenger | None = session.scalars(stmt).first()
+
+        if not passenger:
+            return ResponseEnvelope(
+                success=False,
+                message="Passenger not found",
+                errors=[ErrorItem(code="PASSENGER_NOT_FOUND", message="Passenger does not exist")],
+            )
+
+        info = PassengerInfo(
+            id=passenger.id,
+            passportNumber=passenger.passport_number,
+            fullName=passenger.full_name,
+            email=passenger.email,
         )
 
-    info = PassengerInfo(
-        id=passenger.id,
-        passportNumber=passenger.passport_number,
-        fullName=passenger.full_name,
-        email=passenger.email,
-    )
-
     return ResponseEnvelope(success=True, message="Passenger found", data=info)
+
+
 
 
 @router.post(
@@ -701,12 +977,32 @@ def get_passenger_by_passport(
 )
 def create_or_get_passenger(
     payload: PassengerCreate,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[PassengerInfo]:
     """Alta idempotente de pasajero por pasaporte.
 
     Si el pasajero ya existe (mismo passportNumber), se devuelve el existente.
     """
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoPassengerService()
+        passenger, created = service.create_or_get_passenger(
+            passport_number=payload.passport_number,
+            full_name=payload.full_name,
+            email=payload.email,
+        )
+
+        info = PassengerInfo(
+            id=passenger["_id"],
+            passportNumber=passenger.get("passportNumber", ""),
+            fullName=passenger.get("fullName", ""),
+            email=passenger.get("email"),
+        )
+
+        msg = "Passenger created" if created else "Passenger already exists"
+        return ResponseEnvelope(success=True, message=msg, data=info)
 
     stmt: Select[tuple[Passenger]] = select(Passenger).where(
         Passenger.passport_number == payload.passport_number
@@ -743,19 +1039,36 @@ def create_or_get_passenger(
 )
 def list_passengers_for_flight(
     flight_id: UUID,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[list[PassengerInfo]]:
     """Listar pasajeros asociados a un vuelo.
 
     Incluye pasajeros con reservas o tickets para ese vuelo (conjunto unión).
     """
 
-    # Verificar que el vuelo exista
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoFlightPassengerService()
+        passengers = service.list_passengers_for_flight(str(flight_id))
+
+        items = [
+            PassengerInfo(
+                id=p["_id"],
+                passportNumber=p.get("passportNumber", ""),
+                fullName=p.get("fullName", ""),
+                email=p.get("email"),
+            )
+            for p in passengers
+        ]
+
+        meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+        return ResponseEnvelope(success=True, message="Flight passengers", data=items, meta=meta)
+
     flight: Flight | None = session.get(Flight, flight_id)
     if not flight:
         raise HTTPException(status_code=404, detail="Flight not found")
 
-    # Pasajeros con reservas
     r_stmt: Select[tuple[Passenger]] = (
         select(Passenger)
         .join(Reservation, Reservation.passenger_id == Passenger.id)
@@ -763,7 +1076,6 @@ def list_passengers_for_flight(
     )
     passengers_from_res = list(session.scalars(r_stmt).all())
 
-    # Pasajeros con tickets
     t_stmt: Select[tuple[Passenger]] = (
         select(Passenger)
         .join(Ticket, Ticket.passenger_id == Passenger.id)
@@ -771,7 +1083,6 @@ def list_passengers_for_flight(
     )
     passengers_from_tickets = list(session.scalars(t_stmt).all())
 
-    # Unir por id
     by_id: dict[UUID, Passenger] = {}
     for p in passengers_from_res + passengers_from_tickets:
         by_id[p.id] = p
@@ -796,7 +1107,7 @@ def list_passengers_for_flight(
 )
 def purchase_ticket(
     payload: TicketPurchaseCreate,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[TicketInfo]:
     """Comprar un asiento.
 
@@ -807,6 +1118,63 @@ def purchase_ticket(
     - Si está AVAILABLE o RESERVED por el mismo pasajero, se genera un ticket PAID
       y el asiento pasa a SOLD.
     """
+
+    # Validar entryNodeId
+    if payload.entry_node_id and payload.entry_node_id not in ["NODE_1", "NODE_2"]:
+        return ResponseEnvelope(
+            success=False,
+            message="Invalid entry node",
+            errors=[ErrorItem(code="INVALID_ENTRY_NODE", message="Entry node must be NODE_1 or NODE_2")],
+        )
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoTicketService()
+        result, error_code = service.purchase_ticket(
+            flight_id=str(payload.flight_id),
+            seat_number=payload.seat_number,
+            passport_number=payload.passport_number,
+            full_name=payload.full_name,
+            email=payload.email,
+        )
+
+        if error_code == "SEAT_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat not found",
+                errors=[ErrorItem(code="SEAT_NOT_FOUND", message="Seat does not exist for this flight")],
+            )
+
+        if error_code == "SEAT_SOLD":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat already sold",
+                errors=[ErrorItem(code="SEAT_SOLD", message=f"Seat {payload.seat_number} is already SOLD.")],
+            )
+
+        if error_code == "SEAT_RESERVED_BY_OTHER":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat reserved by another passenger",
+                errors=[ErrorItem(code="SEAT_RESERVED_BY_OTHER", message="Seat is reserved by a different passenger.")],
+            )
+
+        ticket = result["ticket"]
+
+        info = TicketInfo(
+            id=ticket["_id"],
+            ticketNumber=ticket["ticketNumber"],
+            passengerId=ticket["passengerId"],
+            flightId=ticket["flightId"],
+            seatId=ticket["seatId"],
+            ticketStatus=ticket["ticketStatus"],
+        )
+
+        return ResponseEnvelope(success=True, message="Ticket purchased", data=info)
+ 
+
+
 
     # Verificar vuelo
     flight: Flight | None = session.get(Flight, payload.flight_id)
@@ -991,7 +1359,7 @@ def purchase_ticket(
 )
 def refund_request(
     ticket_id: UUID,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[TicketInfo]:
     """Solicitar reembolso de un ticket.
 
@@ -1001,6 +1369,56 @@ def refund_request(
     - Operación de fuerte consistencia: se requiere confirmación distribuida.
     - Resultado: ticket → REFUND_PENDING, asiento → REFUND_PENDING (asiento bloqueado).
     """
+
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoRefundService()
+        result, error_code = service.refund_request(
+            ticket_id=str(ticket_id),
+        )
+
+        if error_code == "TICKET_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Ticket not found",
+                errors=[ErrorItem(code="TICKET_NOT_FOUND", message="Ticket does not exist")],
+            )
+
+        if error_code == "TICKET_NOT_PAID":
+            return ResponseEnvelope(
+                success=False,
+                message="Ticket is not eligible for refund",
+                errors=[
+                    ErrorItem(
+                        code="TICKET_NOT_PAID",
+                        message="Only PAID tickets can be refunded.",
+                    )
+                ],
+            )
+
+        if error_code == "SEAT_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat not found for ticket",
+                errors=[ErrorItem(code="SEAT_NOT_FOUND", message="Seat associated to ticket does not exist")],
+            )
+
+        ticket = result["ticket"]
+
+        info = TicketInfo(
+            id=ticket["_id"],
+            ticketNumber=ticket["ticketNumber"],
+            passengerId=ticket["passengerId"],
+            flightId=ticket["flightId"],
+            seatId=ticket["seatId"],
+            ticketStatus=ticket["ticketStatus"],
+        )
+
+        return ResponseEnvelope(success=True, message="Refund requested — seat is blocked", data=info)
+#heriberto vargas
+
     ticket: Ticket | None = session.get(Ticket, ticket_id)
     if not ticket:
         return ResponseEnvelope(
@@ -1133,7 +1551,7 @@ def refund_request(
 )
 def refund_confirm(
     ticket_id: UUID,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[TicketInfo]:
     """Confirmar el reembolso de un ticket (consistencia eventual).
 
@@ -1145,6 +1563,55 @@ def refund_confirm(
       confirma localmente aunque la replicación sea parcial.
     - Resultado: ticket → REFUNDED, asiento → REFUNDED_AVAILABLE.
     """
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoRefundService()
+        result, error_code = service.refund_confirm(
+            ticket_id=str(ticket_id),
+        )
+
+        if error_code == "TICKET_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Ticket not found",
+                errors=[ErrorItem(code="TICKET_NOT_FOUND", message="Ticket does not exist")],
+            )
+
+        if error_code == "TICKET_NOT_REFUND_PENDING":
+            return ResponseEnvelope(
+                success=False,
+                message="Ticket is not pending refund",
+                errors=[
+                    ErrorItem(
+                        code="TICKET_NOT_REFUND_PENDING",
+                        message="Only REFUND_PENDING tickets can be confirmed.",
+                    )
+                ],
+            )
+
+        if error_code == "SEAT_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat not found for ticket",
+                errors=[ErrorItem(code="SEAT_NOT_FOUND", message="Seat associated to ticket does not exist")],
+            )
+
+        ticket = result["ticket"]
+
+        info = TicketInfo(
+            id=ticket["_id"],
+            ticketNumber=ticket["ticketNumber"],
+            passengerId=ticket["passengerId"],
+            flightId=ticket["flightId"],
+            seatId=ticket["seatId"],
+            ticketStatus=ticket["ticketStatus"],
+        )
+
+        return ResponseEnvelope(success=True, message="Refund confirmed — seat is REFUNDED_AVAILABLE", data=info)
+#heriberto vargas
+
     ticket: Ticket | None = session.get(Ticket, ticket_id)
     if not ticket:
         return ResponseEnvelope(
@@ -1291,9 +1758,18 @@ def refund_confirm(
     response_model=ResponseEnvelope[DashboardSummaryInfo],
 )
 def get_dashboard_summary(
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[DashboardSummaryInfo]:
-    """Resumen operativo global: vuelos, asientos y tickets."""
+    """Resumen operativo global."""
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoDashboardService()
+        data = service.get_summary()
+        info = DashboardSummaryInfo(**data)
+        return ResponseEnvelope(success=True, message="Dashboard summary", data=info)
+
     from sqlalchemy import func
     from ..backend_data.models import Flight as _Flight, Seat as _Seat, Ticket as _Ticket
 
@@ -1334,6 +1810,7 @@ def get_dashboard_summary(
         ticketsRefunded=ticket_counts.get("REFUNDED", 0),
     )
     return ResponseEnvelope(success=True, message="Dashboard summary", data=info)
+#heriberto vargas
 
 
 @router.get(
@@ -1343,9 +1820,22 @@ def get_dashboard_summary(
 def get_dashboard_flights(
     limit: int = Query(default=50, ge=1, le=200),
     only_with_seats: bool = Query(default=True, alias="onlyWithSeats"),
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[List[FlightDashboardInfo]]:
-    """Lista de vuelos con contadores de asientos para panel de gestión."""
+    """Lista de vuelos con contadores de asientos."""
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoDashboardService()
+        flights = service.get_flights(limit=limit)
+        if only_with_seats:
+            flights = [f for f in flights if (f["economySeatsTotal"] + f["firstClassSeatsTotal"]) > 0]
+
+        items = [FlightDashboardInfo(**f) for f in flights]
+        meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+        return ResponseEnvelope(success=True, message="Dashboard flights", data=items, meta=meta)
+
     from ..backend_data.models import Flight as _Flight
 
     stmt = select(_Flight).order_by(_Flight.scheduled_departure_utc_ms.asc())
@@ -1375,7 +1865,7 @@ def get_dashboard_flights(
     ]
     meta = ResponseMeta(total=len(items), page=None, pageSize=None)
     return ResponseEnvelope(success=True, message="Dashboard flights", data=items, meta=meta)
-
+#heriberto vargas
 
 @router.get(
     "/dashboard/entry-city",
@@ -1514,13 +2004,48 @@ def get_sync_metrics(
 )
 def get_ticket_receipt(
     ticket_id: UUID,
-    session: Session = Depends(get_db_session),
+    session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[TicketReceiptInfo]:
-    """Comprobante de ticket con todos los datos del pasajero, vuelo y asiento.
+    """Comprobante de ticket con datos del pasajero, vuelo y asiento."""
 
-    Devuelve los datos estructurados necesarios para generar un comprobante
-    o impresión en el frontend.
-    """
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoTicketReceiptService()
+        result = service.get_receipt(str(ticket_id))
+        if result is None:
+            return ResponseEnvelope(
+                success=False,
+                message="Ticket not found",
+                errors=[ErrorItem(code="TICKET_NOT_FOUND", message="Ticket does not exist")],
+            )
+
+        ticket = result["ticket"]
+        passenger = result["passenger"]
+        flight = result["flight"]
+        seat = result["seat"]
+
+        info = TicketReceiptInfo(
+            ticketId=ticket["_id"],
+            ticketNumber=ticket.get("ticketNumber"),
+            ticketStatus=ticket.get("ticketStatus"),
+            issuedAtUtcMs=ticket.get("issuedAtUtcMs"),
+            pricePaid=ticket.get("pricePaid", 0),
+            passengerId=passenger["_id"] if passenger else None,
+            passportNumber=passenger.get("passportNumber") if passenger else None,
+            fullName=passenger.get("fullName") if passenger else None,
+            email=passenger.get("email") if passenger else None,
+            flightId=flight["_id"] if flight else None,
+            flightCode=flight.get("flightCode") if flight else None,
+            originAirportCode=flight.get("originAirportCode") if flight else None,
+            destinationAirportCode=flight.get("destinationAirportCode") if flight else None,
+            scheduledDepartureUtcMs=flight.get("scheduledDepartureDateTimeUtcMs") if flight else None,
+            seatNumber=seat.get("seatNumber") if seat else None,
+            seatClass=seat.get("seatClass") if seat else None,
+            seatState=seat.get("seatState") if seat else None,
+        )
+        return ResponseEnvelope(success=True, message="Ticket receipt", data=info)
+
     ticket: Ticket | None = session.get(Ticket, ticket_id)
     if not ticket:
         return ResponseEnvelope(
@@ -1560,3 +2085,4 @@ def get_ticket_receipt(
         seatState=seat.seat_state if seat else None,
     )
     return ResponseEnvelope(success=True, message="Ticket receipt", data=info)
+#heriberto vargas

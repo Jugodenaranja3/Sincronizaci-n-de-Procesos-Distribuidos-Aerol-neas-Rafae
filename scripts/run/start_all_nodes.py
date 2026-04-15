@@ -30,8 +30,8 @@ BACKEND_DIR = REPO_ROOT / "apps" / "backend"
 
 # DB defaults (same as .env and docker-compose.yml)
 DEFAULTS = {
-    "POSTGRES_URL_NODE_1": "postgresql+psycopg://arp:arp_dev_secret@localhost:5432/arp_node1",
-    "POSTGRES_URL_NODE_2": "postgresql+psycopg://arp:arp_dev_secret@localhost:5433/arp_node2",
+    "POSTGRES_URL_NODE_1": "postgresql+psycopg://arp:arp_dev_secret@localhost:55432/arp_node1",
+    "POSTGRES_URL_NODE_2": "postgresql+psycopg://arp:arp_dev_secret@localhost:55433/arp_node2",
     "MONGODB_URL": "mongodb://localhost:27017",
     "MONGODB_DB_NAME": "arp_node3",
     "NODE_1_BASE_URL": "http://127.0.0.1:8001",

@@ -12,14 +12,10 @@ export default function App() {
   return (
     <main style={{ fontFamily: "system-ui", padding: "2rem" }}>
       <h1>Aerolíneas Rafael Pabón</h1>
-      <p>
-        Frontend base. Usa el enlace siguiente para ir al dashboard operacional.
-      </p>
-      <p style={{ marginBottom: "1rem" }}>
-        <Link to="/dashboard" style={{ color: "#2563eb", textDecoration: "underline" }}>
-          Ir al dashboard
-        </Link>
-      </p>
+      <p>Frontend base (Fase 2 ampliará dashboard y ventas).</p>
+      <nav>
+        <Link to="/sales" style={{ color: "#003366", textDecoration: "none", fontWeight: "bold" }}>Ir a Ventas de Pasajes</Link>
+      </nav>
       <pre style={{ background: "#f4f4f4", padding: "1rem" }}>
         {health ? JSON.stringify(health, null, 2) : "Cargando /health…"}
       </pre>
