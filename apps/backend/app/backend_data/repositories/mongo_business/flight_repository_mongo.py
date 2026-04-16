@@ -25,6 +25,8 @@ class MongoFlightRepository:
         origin: str | None = None,
         destination: str | None = None,
         limit: int = 100,
+        day_start_ms: int | None = None,
+        day_end_ms: int | None = None,
     ) -> list[dict[str, Any]]:
         query: dict[str, Any] = {}
 
@@ -33,6 +35,14 @@ class MongoFlightRepository:
 
         if destination:
             query["destinationAirportCode"] = destination.strip().upper()
+
+        if day_start_ms is not None or day_end_ms is not None:
+            range_query: dict[str, Any] = {}
+            if day_start_ms is not None:
+                range_query["$gte"] = int(day_start_ms)
+            if day_end_ms is not None:
+                range_query["$lt"] = int(day_end_ms)
+            query["scheduledDepartureDateTimeUtcMs"] = range_query
 
         cursor = (
             self.db[COLL_FLIGHTS]

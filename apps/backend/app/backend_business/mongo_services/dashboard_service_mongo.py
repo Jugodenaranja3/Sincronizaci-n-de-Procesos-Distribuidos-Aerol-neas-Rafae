@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from ...backend_data.database import get_mongo_db
 from ...backend_data.mongo_seed import (
     COLL_COST_MATRIX_ECONOMY,
@@ -58,6 +60,7 @@ class MongoDashboardService:
         page: int,
         page_size: int,
         only_with_seats: bool,
+        search: str | None = None,
     ) -> tuple[list[dict], int]:
         query: dict = {}
         if only_with_seats:
@@ -65,6 +68,21 @@ class MongoDashboardService:
             if not flight_ids_with_seats:
                 return [], 0
             query = {"_id": {"$in": flight_ids_with_seats}}
+
+        search_term = (search or "").strip()
+        if search_term:
+            regex = {"$regex": re.escape(search_term), "$options": "i"}
+            search_query = {
+                "$or": [
+                    {"flightCode": regex},
+                    {"originAirportCode": regex},
+                    {"destinationAirportCode": regex},
+                ]
+            }
+            if query:
+                query = {"$and": [query, search_query]}
+            else:
+                query = search_query
 
         total = self.db[COLL_FLIGHTS].count_documents(query)
         offset = max(0, (page - 1) * page_size)

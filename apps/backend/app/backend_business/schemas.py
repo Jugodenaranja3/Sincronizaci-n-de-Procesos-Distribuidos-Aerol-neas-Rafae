@@ -112,6 +112,26 @@ class TicketPurchaseCreate(BaseModel):
         populate_by_name = True
 
 
+class FlightEnsureCreate(BaseModel):
+    origin_airport_code: str = Field(alias="originAirportCode")
+    destination_airport_code: str = Field(alias="destinationAirportCode")
+    travel_date: str = Field(alias="travelDate")
+
+    class Config:
+        populate_by_name = True
+
+
+class FlightEnsureInfo(BaseModel):
+    flight_id: UUID = Field(alias="flightId")
+    flight_code: str = Field(alias="flightCode")
+    created: bool
+    seats_created: int = Field(alias="seatsCreated")
+    scheduled_departure_utc_ms: int = Field(alias="scheduledDepartureUtcMs")
+
+    class Config:
+        populate_by_name = True
+
+
 class TicketInfo(BaseModel):
     id: UUID
     ticket_number: str = Field(alias="ticketNumber")

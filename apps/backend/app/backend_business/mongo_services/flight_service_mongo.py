@@ -19,11 +19,15 @@ class MongoFlightService:
         origin: str | None = None,
         destination: str | None = None,
         limit: int = 100,
+        day_start_ms: int | None = None,
+        day_end_ms: int | None = None,
     ) -> list[dict[str, Any]]:
         return self.repo.search_flights(
             origin=origin,
             destination=destination,
             limit=limit,
+            day_start_ms=day_start_ms,
+            day_end_ms=day_end_ms,
         )
 
     def get_flight(self, flight_id: str) -> dict[str, Any] | None:

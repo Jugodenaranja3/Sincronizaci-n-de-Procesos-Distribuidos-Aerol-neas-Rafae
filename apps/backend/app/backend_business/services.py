@@ -23,12 +23,18 @@ class FlightService(BaseRepository):
         origin: Optional[str] = None,
         destination: Optional[str] = None,
         limit: int = 100,
+        day_start_ms: Optional[int] = None,
+        day_end_ms: Optional[int] = None,
     ) -> List[Flight]:
         stmt: Select[tuple[Flight]] = select(Flight)
         if origin:
             stmt = stmt.where(Flight.origin_airport_code == origin.strip().upper())
         if destination:
             stmt = stmt.where(Flight.destination_airport_code == destination.strip().upper())
+        if day_start_ms is not None:
+            stmt = stmt.where(Flight.scheduled_departure_utc_ms >= int(day_start_ms))
+        if day_end_ms is not None:
+            stmt = stmt.where(Flight.scheduled_departure_utc_ms < int(day_end_ms))
         stmt = stmt.order_by(Flight.scheduled_departure_utc_ms).limit(limit)
         return list(self.session.scalars(stmt).all())
 

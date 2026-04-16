@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ensureOperationalFlight,
   getOptimalRoutes,
   searchFlights,
   getFlightDetail,
@@ -14,6 +15,17 @@ function isFutureOrUpcoming(flight) {
   return Number(flight.scheduledDepartureUtcMs) >= Date.now() - 60 * 60 * 1000;
 }
 
+function isOnTravelDate(flight, travelDate) {
+  if (!travelDate) return true;
+  const ts = Number(flight?.scheduledDepartureUtcMs || 0);
+  if (!ts) return false;
+
+  const dayStart = Date.parse(`${travelDate}T00:00:00Z`);
+  if (Number.isNaN(dayStart)) return true;
+  const dayEnd = dayStart + 24 * 60 * 60 * 1000;
+  return ts >= dayStart && ts < dayEnd;
+}
+
 function flightSorter(a, b) {
   const at = Number(a?.scheduledDepartureUtcMs || 0);
   const bt = Number(b?.scheduledDepartureUtcMs || 0);
@@ -25,7 +37,7 @@ export function useSalesRoutePlanning() {
   const [error, setError] = useState(null);
   const [itineraries, setItineraries] = useState([]);
 
-  async function runSearch({ origin, destination, limitPerSegment = 8 }) {
+  async function runSearch({ origin, destination, travelDate, limitPerSegment = 8 }) {
     const cleanedOrigin = String(origin || "").trim().toUpperCase();
     const cleanedDestination = String(destination || "").trim().toUpperCase();
 
@@ -61,6 +73,7 @@ export function useSalesRoutePlanning() {
               const flightsEnvelope = await searchFlights({
                 origin: segment.originAirportCode,
                 destination: segment.destinationAirportCode,
+                travelDate,
                 limit: limitPerSegment,
               });
 
@@ -75,7 +88,40 @@ export function useSalesRoutePlanning() {
               const flights = (flightsEnvelope.data || [])
                 .filter((f) => f.status === "SCHEDULED")
                 .filter(isFutureOrUpcoming)
+                .filter((f) => isOnTravelDate(f, travelDate))
                 .sort(flightSorter);
+
+              if (flights.length === 0 && travelDate) {
+                try {
+                  const ensureEnv = await ensureOperationalFlight({
+                    originAirportCode: segment.originAirportCode,
+                    destinationAirportCode: segment.destinationAirportCode,
+                    travelDate,
+                  });
+
+                  if (ensureEnv.success) {
+                    const refetchEnv = await searchFlights({
+                      origin: segment.originAirportCode,
+                      destination: segment.destinationAirportCode,
+                      travelDate,
+                      limit: limitPerSegment,
+                    });
+                    if (refetchEnv.success) {
+                      const regenerated = (refetchEnv.data || [])
+                        .filter((f) => f.status === "SCHEDULED")
+                        .filter((f) => isOnTravelDate(f, travelDate))
+                        .sort(flightSorter);
+                      return {
+                        ...segment,
+                        flights: regenerated,
+                        error: null,
+                      };
+                    }
+                  }
+                } catch {
+                  // Best-effort generation: keep empty list if creation fails.
+                }
+              }
 
               return {
                 ...segment,
@@ -120,6 +166,7 @@ export function useFlightSeatSelection(flightId) {
   const [error, setError] = useState(null);
   const [flight, setFlight] = useState(null);
   const [seats, setSeats] = useState([]);
+  const [refreshToken, setRefreshToken] = useState(0);
 
   useEffect(() => {
     if (!flightId) {
@@ -164,7 +211,7 @@ export function useFlightSeatSelection(flightId) {
     return () => {
       cancelled = true;
     };
-  }, [flightId]);
+  }, [flightId, refreshToken]);
 
   const availableSeats = useMemo(
     () => seats.filter((s) => s.seatState === "AVAILABLE"),
@@ -186,6 +233,10 @@ export function useFlightSeatSelection(flightId) {
     return envelope;
   }
 
+  function refresh() {
+    setRefreshToken((prev) => prev + 1);
+  }
+
   return {
     loading,
     error,
@@ -195,5 +246,6 @@ export function useFlightSeatSelection(flightId) {
     reserve,
     purchase,
     cancel,
+    refresh,
   };
 }

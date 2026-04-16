@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from typing import List
-from uuid import UUID, uuid4
+from uuid import UUID, NAMESPACE_DNS, uuid4, uuid5
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import Select, create_engine, func, select, text
+from sqlalchemy import Select, create_engine, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from .schemas import (
@@ -17,6 +18,8 @@ from .schemas import (
     FlightStatusBreakdownItem,
     FlightDashboardInfo,
     FlightDetail,
+    FlightEnsureCreate,
+    FlightEnsureInfo,
     FlightSummary,
     InputsOverviewInfo,
     MatrixRouteItem,
@@ -69,10 +72,14 @@ from ..sync_runtime.internal_errors import DistributedOperationAbortError, Distr
 from ..sync_runtime.runtime_context import get_current_node_id, get_distributed_operation_service
 from config.app_settings import (
     API_V1_PREFIX,
+    DEFAULT_ECONOMY_ROWS,
+    DEFAULT_FIRST_CLASS_ROWS,
+    DEFAULT_SEATS_PER_ROW,
     REFUND_PROPAGATION_DELAY_MINUTES,
     ROUTE_PRIMARY_CRITERION,
     ROUTE_SECONDARY_CRITERION,
 )
+from ..backend_data.mongo_seed import COLL_FLIGHTS, COLL_SEATS
 
 
 router = APIRouter(prefix=API_V1_PREFIX, tags=["api-v1"])
@@ -145,6 +152,7 @@ def api_ping() -> ResponseEnvelope[dict]:
 def search_flights(
     origin: str | None = Query(default=None, description="Código IATA de aeropuerto origen"),
     destination: str | None = Query(default=None, description="Código IATA de aeropuerto destino"),
+    travel_date: str | None = Query(default=None, alias="travelDate", description="Fecha de viaje (YYYY-MM-DD)"),
     limit: int = Query(default=50, ge=1, le=200),
     session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[list[FlightSummary]]:
@@ -156,9 +164,31 @@ def search_flights(
 
     cfg = get_config()
 
+    day_start_ms: int | None = None
+    day_end_ms: int | None = None
+    if travel_date:
+        try:
+            travel_day = datetime.fromisoformat(travel_date).date()
+        except ValueError:
+            return ResponseEnvelope(
+                success=False,
+                message="Invalid travel date",
+                errors=[ErrorItem(code="INVALID_TRAVEL_DATE", message="travelDate must be ISO format YYYY-MM-DD")],
+            )
+        day_start = datetime(travel_day.year, travel_day.month, travel_day.day, 0, 0, 0, tzinfo=timezone.utc)
+        day_end = day_start + timedelta(days=1)
+        day_start_ms = int(day_start.timestamp() * 1000)
+        day_end_ms = int(day_end.timestamp() * 1000)
+
     if cfg.node_id == "NODE_3":
         service = MongoFlightService()
-        flights = service.search_flights(origin=origin, destination=destination, limit=limit)
+        flights = service.search_flights(
+            origin=origin,
+            destination=destination,
+            limit=limit,
+            day_start_ms=day_start_ms,
+            day_end_ms=day_end_ms,
+        )
 
         items: list[FlightSummary] = [
             FlightSummary(
@@ -173,7 +203,13 @@ def search_flights(
         ]
     else:
         service = FlightService(session)
-        flights = service.search_flights(origin=origin, destination=destination, limit=limit)
+        flights = service.search_flights(
+            origin=origin,
+            destination=destination,
+            limit=limit,
+            day_start_ms=day_start_ms,
+            day_end_ms=day_end_ms,
+        )
 
         items: list[FlightSummary] = [
             FlightSummary(
@@ -306,6 +342,190 @@ def get_flight_seats(
 
     meta = ResponseMeta(total=len(items), page=None, pageSize=None)
     return ResponseEnvelope(success=True, message="Flight seats", data=items, meta=meta)
+
+
+@router.post(
+    "/flights/ensure-operational",
+    response_model=ResponseEnvelope[FlightEnsureInfo],
+)
+def ensure_operational_flight(
+    payload: FlightEnsureCreate,
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[FlightEnsureInfo]:
+    """Create an operational synthetic flight + seats for a route/date if missing.
+
+    Idempotency key: origin + destination + travelDate (UTC date string).
+    """
+
+    origin = payload.origin_airport_code.strip().upper()
+    destination = payload.destination_airport_code.strip().upper()
+    if not origin or not destination:
+        return ResponseEnvelope(
+            success=False,
+            message="Invalid route",
+            errors=[ErrorItem(code="INVALID_ROUTE", message="originAirportCode and destinationAirportCode are required")],
+        )
+    if origin == destination:
+        return ResponseEnvelope(
+            success=False,
+            message="Invalid route",
+            errors=[ErrorItem(code="INVALID_ROUTE", message="originAirportCode and destinationAirportCode must differ")],
+        )
+
+    try:
+        travel_day = datetime.fromisoformat(payload.travel_date).date()
+    except ValueError:
+        return ResponseEnvelope(
+            success=False,
+            message="Invalid travel date",
+            errors=[ErrorItem(code="INVALID_TRAVEL_DATE", message="travelDate must be ISO format YYYY-MM-DD")],
+        )
+
+    # Default deterministic departure time for synthetic flights.
+    scheduled_dt = datetime(travel_day.year, travel_day.month, travel_day.day, 12, 0, 0, tzinfo=timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+    if travel_day == now_utc.date() and scheduled_dt <= now_utc:
+        # For same-day generation, keep it in the near future to avoid being filtered as past.
+        scheduled_dt = now_utc.replace(second=0, microsecond=0) + timedelta(minutes=15)
+    scheduled_ms = int(scheduled_dt.timestamp() * 1000)
+
+    flight_key = f"AUTO|{origin}|{destination}|{travel_day.isoformat()}"
+    flight_uuid = uuid5(NAMESPACE_DNS, flight_key)
+    flight_code = f"AUTO-{origin}{destination}-{travel_day.strftime('%Y%m%d')}"
+
+    seat_labels: list[tuple[str, str]] = []
+    for row in range(1, DEFAULT_ECONOMY_ROWS + 1):
+        for col in range(DEFAULT_SEATS_PER_ROW):
+            seat_labels.append((f"{row}{chr(ord('A') + col)}", "ECONOMY"))
+    base = DEFAULT_ECONOMY_ROWS
+    for row in range(1, DEFAULT_FIRST_CLASS_ROWS + 1):
+        for col in range(DEFAULT_SEATS_PER_ROW):
+            seat_labels.append((f"{base + row}{chr(ord('A') + col)}", "FIRST"))
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        db = MongoFlightService().db
+        existing = db[COLL_FLIGHTS].find_one({"_id": str(flight_uuid)})
+        if existing:
+            info = FlightEnsureInfo(
+                flightId=UUID(existing["_id"]),
+                flightCode=existing.get("flightCode", flight_code),
+                created=False,
+                seatsCreated=0,
+                scheduledDepartureUtcMs=int(existing.get("scheduledDepartureDateTimeUtcMs", scheduled_ms) or scheduled_ms),
+            )
+            return ResponseEnvelope(success=True, message="Operational flight already exists", data=info)
+
+        eco_total = sum(1 for _, cls in seat_labels if cls == "ECONOMY")
+        fst_total = sum(1 for _, cls in seat_labels if cls == "FIRST")
+
+        db[COLL_FLIGHTS].insert_one(
+            {
+                "_id": str(flight_uuid),
+                "flightCode": flight_code,
+                "scheduledDepartureDateTimeUtcMs": scheduled_ms,
+                "originAirportCode": origin,
+                "destinationAirportCode": destination,
+                "status": "SCHEDULED",
+                "aircraftRegistration": None,
+                "aircraftFleetId": "AUTO",
+                "economySeatsTotal": eco_total,
+                "firstClassSeatsTotal": fst_total,
+                "economySeatsAvailable": eco_total,
+                "firstClassSeatsAvailable": fst_total,
+                "economySeatsSold": 0,
+                "firstClassSeatsSold": 0,
+                "economySeatsReserved": 0,
+                "firstClassSeatsReserved": 0,
+            }
+        )
+
+        seat_docs = []
+        for seat_number, seat_class in seat_labels:
+            seat_uuid = uuid5(NAMESPACE_DNS, f"SEAT|{flight_key}|{seat_number}")
+            seat_docs.append(
+                {
+                    "_id": str(seat_uuid),
+                    "flightId": str(flight_uuid),
+                    "seatNumber": seat_number,
+                    "seatClass": seat_class,
+                    "seatState": "AVAILABLE",
+                    "version": 0,
+                }
+            )
+        if seat_docs:
+            db[COLL_SEATS].insert_many(seat_docs)
+
+        info = FlightEnsureInfo(
+            flightId=flight_uuid,
+            flightCode=flight_code,
+            created=True,
+            seatsCreated=len(seat_docs),
+            scheduledDepartureUtcMs=scheduled_ms,
+        )
+        return ResponseEnvelope(success=True, message="Operational flight created", data=info)
+
+    existing_pg = session.get(Flight, flight_uuid)
+    if existing_pg is not None:
+        info = FlightEnsureInfo(
+            flightId=existing_pg.id,
+            flightCode=existing_pg.flight_code,
+            created=False,
+            seatsCreated=0,
+            scheduledDepartureUtcMs=existing_pg.scheduled_departure_utc_ms,
+        )
+        return ResponseEnvelope(success=True, message="Operational flight already exists", data=info)
+
+    eco_total = sum(1 for _, cls in seat_labels if cls == "ECONOMY")
+    fst_total = sum(1 for _, cls in seat_labels if cls == "FIRST")
+
+    flight = Flight(
+        id=flight_uuid,
+        flight_code=flight_code,
+        scheduled_departure_utc_ms=scheduled_ms,
+        actual_departure_utc_ms=None,
+        origin_airport_code=origin,
+        destination_airport_code=destination,
+        status="SCHEDULED",
+        aircraft_id=None,
+        aircraft_registration=None,
+        aircraft_fleet_id="AUTO",
+        economy_seats_total=eco_total,
+        first_class_seats_total=fst_total,
+        economy_seats_available=eco_total,
+        first_class_seats_available=fst_total,
+        economy_seats_sold=0,
+        first_class_seats_sold=0,
+        economy_seats_reserved=0,
+        first_class_seats_reserved=0,
+    )
+    session.add(flight)
+
+    seats_to_add: list[Seat] = []
+    for seat_number, seat_class in seat_labels:
+        seat_uuid = uuid5(NAMESPACE_DNS, f"SEAT|{flight_key}|{seat_number}")
+        seats_to_add.append(
+            Seat(
+                id=seat_uuid,
+                flight_id=flight_uuid,
+                seat_number=seat_number,
+                seat_class=seat_class,
+                seat_state="AVAILABLE",
+                version=0,
+            )
+        )
+    session.add_all(seats_to_add)
+    session.commit()
+
+    info = FlightEnsureInfo(
+        flightId=flight_uuid,
+        flightCode=flight_code,
+        created=True,
+        seatsCreated=len(seats_to_add),
+        scheduledDepartureUtcMs=scheduled_ms,
+    )
+    return ResponseEnvelope(success=True, message="Operational flight created", data=info)
 
 
 @router.get(
@@ -2034,6 +2254,7 @@ def get_dashboard_flights(
     page_size: int = Query(default=50, alias="pageSize", ge=1, le=200),
     limit: int | None = Query(default=None, ge=1, le=200),
     only_with_seats: bool = Query(default=True, alias="onlyWithSeats"),
+    search: str | None = Query(default=None),
     session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[List[FlightDashboardInfo]]:
     """Lista de vuelos con contadores de asientos."""
@@ -2048,6 +2269,7 @@ def get_dashboard_flights(
             page=page,
             page_size=effective_page_size,
             only_with_seats=only_with_seats,
+            search=search,
         )
 
         items = [FlightDashboardInfo(**f) for f in flights]
@@ -2061,6 +2283,18 @@ def get_dashboard_flights(
     if only_with_seats:
         stmt = stmt.where(_Flight.economy_seats_total.isnot(None))
         total_stmt = total_stmt.where(_Flight.economy_seats_total.isnot(None))
+
+    search_term = (search or "").strip()
+    if search_term:
+        pattern = f"%{search_term}%"
+        search_filter = or_(
+            _Flight.flight_code.ilike(pattern),
+            _Flight.origin_airport_code.ilike(pattern),
+            _Flight.destination_airport_code.ilike(pattern),
+        )
+        stmt = stmt.where(search_filter)
+        total_stmt = total_stmt.where(search_filter)
+
     total = session.scalar(total_stmt) or 0
     stmt = stmt.offset(offset).limit(effective_page_size)
 

@@ -377,20 +377,24 @@ function FlightsTable({ flightsState, onSelectFlight, selectedFlightId }) {
     setPage,
     onlyWithSeats,
     setOnlyWithSeats,
+    search,
+    setSearch,
   } = flightsState;
 
-  const [searchTerm, setSearchTerm] = useState("");
+  const [searchTerm, setSearchTerm] = useState(search || "");
 
-  const filteredFlights = useMemo(() => {
-    if (!flights) return [];
-    if (!searchTerm) return flights;
-    const lowerSearch = searchTerm.toLowerCase();
-    return flights.filter(f => 
-      String(f.flightCode || "").toLowerCase().includes(lowerSearch) ||
-      String(f.originAirportCode || "").toLowerCase().includes(lowerSearch) ||
-      String(f.destinationAirportCode || "").toLowerCase().includes(lowerSearch)
-    );
-  }, [flights, searchTerm]);
+  useEffect(() => {
+    setSearchTerm(search || "");
+  }, [search]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if ((search || "") !== searchTerm) {
+        setSearch(searchTerm);
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchTerm, search, setSearch]);
 
   const totalItems = meta?.total || 0;
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
@@ -432,7 +436,13 @@ function FlightsTable({ flightsState, onSelectFlight, selectedFlightId }) {
 
       {loading && <p>Cargando vuelos...</p>}
       {error && !loading && <p style={{ color: "var(--dashboard-color-danger)" }}>Error al cargar vuelos: {error}</p>}
-      {!loading && !error && flights.length === 0 && <p>No hay vuelos para mostrar.</p>}
+      {!loading && !error && flights.length === 0 && (
+        <p>
+          {search
+            ? `No hay vuelos que coincidan con "${search}".`
+            : "No hay vuelos para mostrar."}
+        </p>
+      )}
 
       {!loading && !error && flights.length > 0 && (
         <div className="dashboard-card dashboard-table-wrapper" style={{ display: "flex", flexDirection: "column", padding: 0 }}>
@@ -449,7 +459,7 @@ function FlightsTable({ flightsState, onSelectFlight, selectedFlightId }) {
               </tr>
             </thead>
             <tbody>
-              {filteredFlights.map((flight) => {
+              {flights.map((flight) => {
                 const isSelected = selectedFlightId === flight.id;
                 return (
                   <tr key={flight.id} onClick={() => onSelectFlight(flight.id)} className={isSelected ? "selected" : ""} style={{ cursor: "pointer" }}>
@@ -482,7 +492,7 @@ function FlightsTable({ flightsState, onSelectFlight, selectedFlightId }) {
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "0.8rem 1rem", marginTop: "auto", borderTop: "1px solid var(--dashboard-border-subtle)" }}>
             <span style={{ fontSize: "0.8rem", color: "var(--dashboard-text-muted)" }}>
-              Viendo {totalItems === 0 ? 0 : startIndex + 1}-{Math.min(startIndex + filteredFlights.length, totalItems)}
+              Viendo {totalItems === 0 ? 0 : startIndex + 1}-{Math.min(startIndex + flights.length, totalItems)}
             </span>
             <div style={{ display: "flex", gap: "0.5rem" }}>
               <button
