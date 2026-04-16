@@ -372,12 +372,30 @@ class DistributedOperationService:
         event: DistributedEvent,
         operation_name: str,
         operation_started_at_ms: int,
+        wait_for_peer_acks: bool = False,
     ) -> DistributedOperationResult:
         """
         Finalize an already-started distributed operation based on ACK / REJECT and timeout.
+
+        If wait_for_peer_acks is enabled, this method will poll the shared ACK
+        registry until the expected peer acknowledgements arrive or the timeout
+        is exceeded.
         """
         ack_count = self.ack_service.get_ack_count(event.id)
         reject_count = self.reject_service.get_reject_count(event.id)
+
+        if wait_for_peer_acks:
+            remaining_ms = get_remaining_timeout_ms(operation_started_at_ms)
+            poll_interval_s = 0.05
+            while (
+                ack_count < self.expected_peer_ack_count()
+                and reject_count == 0
+                and remaining_ms > 0
+            ):
+                time.sleep(min(poll_interval_s, remaining_ms / 1000))
+                ack_count = self.ack_service.get_ack_count(event.id)
+                reject_count = self.reject_service.get_reject_count(event.id)
+                remaining_ms = get_remaining_timeout_ms(operation_started_at_ms)
 
         timed_out = is_timeout_exceeded(
             start_physical_timestamp_ms=operation_started_at_ms,

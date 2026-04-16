@@ -12,8 +12,8 @@ BACKEND_DIR="$REPO_ROOT/apps/backend"
 export NODE_ID=NODE_1
 export BACKEND_PORT=8001
 export BACKEND_HOST=0.0.0.0
-export POSTGRES_URL_NODE_1="${POSTGRES_URL_NODE_1:-postgresql+psycopg://arp:arp_dev_secret@localhost:5432/arp_node1}"
-export POSTGRES_URL_NODE_2="${POSTGRES_URL_NODE_2:-postgresql+psycopg://arp:arp_dev_secret@localhost:5433/arp_node2}"
+export POSTGRES_URL_NODE_1="${POSTGRES_URL_NODE_1:-postgresql+psycopg://arp:arp_dev_secret@localhost:55432/arp_node1}"
+export POSTGRES_URL_NODE_2="${POSTGRES_URL_NODE_2:-postgresql+psycopg://arp:arp_dev_secret@localhost:55433/arp_node2}"
 export MONGODB_URL="${MONGODB_URL:-mongodb://localhost:27017}"
 export MONGODB_DB_NAME="${MONGODB_DB_NAME:-arp_node3}"
 # Peer node base URLs (used by the internal HTTP client)

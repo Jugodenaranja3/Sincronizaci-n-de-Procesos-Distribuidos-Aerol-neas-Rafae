@@ -7,11 +7,11 @@ Otros módulos deben importar desde aquí, no duplicar literales.
 REFUND_PROPAGATION_DELAY_MINUTES: int = 15
 
 # —— Estado inicial de asientos (porcentajes 0–100) ——
-INITIAL_SOLD_PERCENTAGE: int = 73
-INITIAL_RESERVED_PERCENTAGE: int = 3
+INITIAL_SOLD_PERCENTAGE: int = 0
+INITIAL_RESERVED_PERCENTAGE: int = 0
 
 # —— Sync distribuido ——
-DISTRIBUTED_TIMEOUT_SECONDS: int = 10
+DISTRIBUTED_TIMEOUT_SECONDS: int = 60
 
 # —— Rutas óptimas ——
 ROUTE_PRIMARY_CRITERION: str = "LOWEST_COST"  # o LOWEST_TIME como secundario

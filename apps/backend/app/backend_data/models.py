@@ -189,6 +189,10 @@ class Flight(Base):
     economy_seats_reserved: Mapped[int | None] = mapped_column(Integer, nullable=True)
     first_class_seats_reserved: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
+    # Prices in USD
+    economy_price: Mapped[float | None] = mapped_column(Integer, nullable=True)
+    first_class_price: Mapped[float | None] = mapped_column(Integer, nullable=True)
+
     aircraft: Mapped["Aircraft | None"] = relationship(back_populates="flights")
     seats: Mapped[list["Seat"]] = relationship(back_populates="flight", cascade="all, delete-orphan")
     status_history: Mapped[list["FlightStatusHistory"]] = relationship(

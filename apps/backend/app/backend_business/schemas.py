@@ -35,6 +35,8 @@ class FlightSummary(BaseModel):
     destination_airport_code: str = Field(alias="destinationAirportCode")
     scheduled_departure_utc_ms: int = Field(alias="scheduledDepartureUtcMs")
     status: str
+    economy_price: Optional[float] = Field(default=None, alias="economyPrice")
+    first_class_price: Optional[float] = Field(default=None, alias="firstClassPrice")
 
     class Config:
         populate_by_name = True
@@ -52,6 +54,8 @@ class FlightDetail(FlightSummary):
     first_class_seats_sold: Optional[int] = Field(default=None, alias="firstClassSeatsSold")
     economy_seats_reserved: Optional[int] = Field(default=None, alias="economySeatsReserved")
     first_class_seats_reserved: Optional[int] = Field(default=None, alias="firstClassSeatsReserved")
+    economy_price: Optional[float] = Field(default=None, alias="economyPrice")
+    first_class_price: Optional[float] = Field(default=None, alias="firstClassPrice")
 
     class Config:
         populate_by_name = True
@@ -168,6 +172,15 @@ class RouteVariantInfo(BaseModel):
     total_first_class_cost: int = Field(alias="totalFirstClassCost")
     total_time_minutes: int = Field(alias="totalTimeMinutes")
     segments: List[RouteSegmentInfo]
+
+    class Config:
+        populate_by_name = True
+
+
+class FlightGenerateRequest(BaseModel):
+    origin: str
+    destination: str
+    departure_date: Optional[str] = Field(default=None, alias="departureDate")
 
     class Config:
         populate_by_name = True

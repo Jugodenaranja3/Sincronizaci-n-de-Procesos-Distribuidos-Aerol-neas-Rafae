@@ -188,6 +188,9 @@ def _find_local_event_for_same_seat(
         if orm_row is None:
             return None
         # Convert ORM row back to sync_logic DistributedEvent for conflict detection.
+        event_status = orm_row.event_status
+        if event_status == "APPLIED":
+            event_status = "APPLIED_REMOTE"
         return DistributedEvent(
             id=str(orm_row.id),
             eventType=orm_row.event_type,
@@ -206,39 +209,46 @@ def _find_local_event_for_same_seat(
             ),
             physicalTimestamp=orm_row.physical_timestamp_ms,
             payloadJson=dict(orm_row.payload_json) if orm_row.payload_json else {},
-            eventStatus=orm_row.event_status,
+            eventStatus=event_status,
             conflictFlag=orm_row.conflict_flag,
             conflictResolutionNote=orm_row.conflict_resolution_note or "",
         )
 
     # MongoDB path (NODE_3 — session is None)
-    from apps.backend.app.backend_data.database import get_mongo_db
-    from apps.backend.app.backend_data.repositories.mongo_event_persistence import (
-        mongo_find_latest_event_for_seat,
-    )
-    doc = mongo_find_latest_event_for_seat(get_mongo_db(), flight_id, seat_id)
-    if doc is None:
+    try:
+        from apps.backend.app.backend_data.database import get_mongo_db
+        from apps.backend.app.backend_data.repositories.mongo_event_persistence import (
+            mongo_find_latest_event_for_seat,
+        )
+        doc = mongo_find_latest_event_for_seat(get_mongo_db(), flight_id, seat_id)
+        if doc is None:
+            return None
+        event_status = doc.get("eventStatus", "")
+        if event_status == "APPLIED":
+            event_status = "APPLIED_REMOTE"
+        return DistributedEvent(
+            id=str(doc.get("_id", "")),
+            eventType=doc.get("eventType", ""),
+            entityType=doc.get("entityType", ""),
+            entityId=doc.get("entityId", ""),
+            flightId=doc.get("flightId", ""),
+            seatId=doc.get("seatId", ""),
+            reservationId=doc.get("reservationId") or "",
+            ticketId=doc.get("ticketId") or "",
+            passengerId=doc.get("passengerId") or "",
+            originNodeId=doc.get("originNodeId", ""),
+            targetNodeId=doc.get("targetNodeId") or "",
+            lamportTime=doc.get("lamportTime", 0),
+            vectorClock=list(doc.get("vectorClock") or [0, 0, 0]),
+            physicalTimestamp=doc.get("physicalTimestamp", 0),
+            payloadJson=dict(doc.get("payloadJson") or {}),
+            eventStatus=event_status,
+            conflictFlag=bool(doc.get("conflictFlag", False)),
+            conflictResolutionNote=doc.get("conflictResolutionNote") or "",
+        )
+    except Exception as e:
+        print(f"[_find_local_event_for_same_seat] MongoDB lookup failed: {e}")
         return None
-    return DistributedEvent(
-        id=str(doc.get("_id", "")),
-        eventType=doc.get("eventType", ""),
-        entityType=doc.get("entityType", ""),
-        entityId=doc.get("entityId", ""),
-        flightId=doc.get("flightId", ""),
-        seatId=doc.get("seatId", ""),
-        reservationId=doc.get("reservationId") or "",
-        ticketId=doc.get("ticketId") or "",
-        passengerId=doc.get("passengerId") or "",
-        originNodeId=doc.get("originNodeId", ""),
-        targetNodeId=doc.get("targetNodeId") or "",
-        lamportTime=doc.get("lamportTime", 0),
-        vectorClock=list(doc.get("vectorClock") or [0, 0, 0]),
-        physicalTimestamp=doc.get("physicalTimestamp", 0),
-        payloadJson=dict(doc.get("payloadJson") or {}),
-        eventStatus=doc.get("eventStatus", ""),
-        conflictFlag=bool(doc.get("conflictFlag", False)),
-        conflictResolutionNote=doc.get("conflictResolutionNote") or "",
-    )
 
 
 def _store_applied_event(event: DistributedEvent, session: Session | None) -> None:
@@ -313,44 +323,47 @@ def _store_applied_event(event: DistributedEvent, session: Session | None) -> No
         session.flush()
     else:
         # MongoDB path (NODE_3)
-        from apps.backend.app.backend_data.database import get_mongo_db
-        from apps.backend.app.backend_data.repositories.mongo_event_persistence import (
-            mongo_persist_distributed_event,
-            mongo_persist_sync_replica_log,
-        )
-        db = get_mongo_db()
-        doc_id = mongo_persist_distributed_event(
-            db,
-            event_type=event.eventType,
-            entity_type=event.entityType,
-            entity_id=event.entityId,
-            flight_id=event.flightId,
-            seat_id=event.seatId,
-            reservation_id=event.reservationId or "",
-            ticket_id=event.ticketId or "",
-            passenger_id=event.passengerId or "",
-            origin_node_id=event.originNodeId,
-            target_node_id=event.targetNodeId or "",
-            lamport_time=event.lamportTime,
-            vector_clock=list(event.vectorClock),
-            physical_timestamp_ms=event.physicalTimestamp,
-            payload_json=dict(event.payloadJson),
-            event_status=REPLICATION_STATUS_APPLIED,
-            conflict_flag=event.conflictFlag,
-            conflict_resolution_note=event.conflictResolutionNote or "",
-        )
-        mongo_persist_sync_replica_log(
-            db,
-            distributed_event_ref=event.id,
-            source_node_id=event.originNodeId,
-            target_node_id=_current_node_id(),
-            replication_status=REPLICATION_STATUS_APPLIED,
-            lamport_time=event.lamportTime,
-            vector_clock=list(event.vectorClock),
-            sent_at_utc_ms=event.physicalTimestamp,
-            received_at_utc_ms=now_ms,
-            applied_at_utc_ms=now_ms,
-        )
+        try:
+            from apps.backend.app.backend_data.database import get_mongo_db
+            from apps.backend.app.backend_data.repositories.mongo_event_persistence import (
+                mongo_persist_distributed_event,
+                mongo_persist_sync_replica_log,
+            )
+            db = get_mongo_db()
+            doc_id = mongo_persist_distributed_event(
+                db,
+                event_type=event.eventType,
+                entity_type=event.entityType,
+                entity_id=event.entityId,
+                flight_id=event.flightId,
+                seat_id=event.seatId,
+                reservation_id=event.reservationId or "",
+                ticket_id=event.ticketId or "",
+                passenger_id=event.passengerId or "",
+                origin_node_id=event.originNodeId,
+                target_node_id=event.targetNodeId or "",
+                lamport_time=event.lamportTime,
+                vector_clock=list(event.vectorClock),
+                physical_timestamp_ms=event.physicalTimestamp,
+                payload_json=dict(event.payloadJson),
+                event_status=REPLICATION_STATUS_APPLIED,
+                conflict_flag=event.conflictFlag,
+                conflict_resolution_note=event.conflictResolutionNote or "",
+            )
+            mongo_persist_sync_replica_log(
+                db,
+                distributed_event_ref=event.id,
+                source_node_id=event.originNodeId,
+                target_node_id=_current_node_id(),
+                replication_status=REPLICATION_STATUS_APPLIED,
+                lamport_time=event.lamportTime,
+                vector_clock=list(event.vectorClock),
+                sent_at_utc_ms=event.physicalTimestamp,
+                received_at_utc_ms=now_ms,
+                applied_at_utc_ms=now_ms,
+            )
+        except Exception as e:
+            print(f"[_store_applied_event] MongoDB persistence failed: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -464,10 +477,13 @@ def replicate_event(
             ),
         )
     except Exception as exc:  # noqa: BLE001
+        import traceback
+        error_detail = f"{type(exc).__name__}: {str(exc)}"
+        print(f"[replicate_event] ERROR: {error_detail}\n{traceback.format_exc()}")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content=_error_body(
-                code="INTERNAL_ERROR", field="general", detail=str(exc), request_id=request_id
+                code="INTERNAL_ERROR", field="general", detail=error_detail, request_id=request_id
             ),
         )
 

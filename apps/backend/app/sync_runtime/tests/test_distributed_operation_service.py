@@ -38,9 +38,11 @@ Common errors:
 - conflict resolution not matching sync_logic rules
 """
 
+import threading
+import time
 import unittest
 
-from apps.backend.app.sync_runtime.internal_models import ReplicateEventRequest
+from apps.backend.app.sync_runtime.internal_models import AckRequest, ReplicateEventRequest
 from apps.backend.app.sync_runtime.services.distributed_operation_service import (
     DistributedOperationService,
 )
@@ -253,6 +255,63 @@ class TestDistributedOperationService(unittest.TestCase):
         self.assertIsNotNone(evaluation.ack_request)
         self.assertIsNone(evaluation.reject_request)
         self.assertEqual(evaluation.incoming_event.originNodeId, "NODE_2")
+
+
+if __name__ == "__main__":
+    def test_finalize_distributed_operation_waits_for_peer_acks(self) -> None:
+        event = self.service.create_local_event(
+            event_type="SEAT_RESERVED",
+            entity_type="Seat",
+            entity_id="SEAT-040",
+            flight_id="FLIGHT-040",
+            seat_id="SEAT-040",
+            operation_name="RESERVE_SEAT",
+            payload_json={
+                "seatStateBefore": "AVAILABLE",
+                "seatStateAfter": "RESERVED",
+            },
+            passenger_id="PASSENGER-040",
+            reservation_id="RESERVATION-040",
+        )
+
+        def register_acks_later() -> None:
+            time.sleep(0.1)
+            ack1 = AckRequest(
+                distributedEventId=event.id,
+                sourceNodeId="NODE_2",
+                targetNodeId="NODE_1",
+                decision="ACK",
+                lamportTime=2,
+                vectorClock=[0, 2, 0],
+                physicalTimestamp=1710000000100,
+            )
+            self.service.register_ack_locally(payload=ack1, request_id="REQ-ACK-1")
+            time.sleep(0.06)
+            ack2 = AckRequest(
+                distributedEventId=event.id,
+                sourceNodeId="NODE_3",
+                targetNodeId="NODE_1",
+                decision="ACK",
+                lamportTime=3,
+                vectorClock=[0, 2, 1],
+                physicalTimestamp=1710000000160,
+            )
+            self.service.register_ack_locally(payload=ack2, request_id="REQ-ACK-2")
+
+        thread = threading.Thread(target=register_acks_later, daemon=True)
+        thread.start()
+
+        result = self.service.finalize_distributed_operation(
+            request_id="REQ-WAIT-ACKS",
+            event=event,
+            operation_name="reserve_seat",
+            operation_started_at_ms=int(time.time() * 1000),
+            wait_for_peer_acks=True,
+        )
+
+        thread.join(timeout=1.0)
+        self.assertTrue(result.confirmed)
+        self.assertEqual(result.ack_count, 2)
 
 
 if __name__ == "__main__":

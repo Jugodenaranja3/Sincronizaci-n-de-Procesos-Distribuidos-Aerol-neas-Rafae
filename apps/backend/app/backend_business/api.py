@@ -6,7 +6,7 @@ from typing import List
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import Select, select
+from sqlalchemy import Select, select, text
 from sqlalchemy.orm import Session
 
 from .schemas import (
@@ -17,6 +17,7 @@ from .schemas import (
     FleetAircraftInfo,
     FlightDashboardInfo,
     FlightDetail,
+    FlightGenerateRequest,
     FlightSummary,
     OptimalRoutesInfo,
     PassengerCreate,
@@ -48,7 +49,7 @@ from .mongo_services import (
 #heriberto vargas
 #heriberto vargas
 from ..settings import get_config
-from ..backend_data.database import get_session_factory, get_optional_db_session
+from ..backend_data.database import get_session_factory, get_optional_db_session, mongo_client, mongo_client
 from ..backend_data.models import Airport, Flight, Passenger, Reservation, RouteEdge, Seat, Ticket
 from ..backend_data.repositories.event_persistence import persist_distributed_event
 from ..backend_data.seat_state_utils import update_flight_seat_counters
@@ -141,6 +142,7 @@ def api_ping() -> ResponseEnvelope[dict]:
 def search_flights(
     origin: str | None = Query(default=None, description="Código IATA de aeropuerto origen"),
     destination: str | None = Query(default=None, description="Código IATA de aeropuerto destino"),
+    departure_date: str | None = Query(default=None, description="Fecha de salida en formato YYYY-MM-DD"),
     limit: int = Query(default=50, ge=1, le=200),
     session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[list[FlightSummary]]:
@@ -164,12 +166,14 @@ def search_flights(
                 destinationAirportCode=f.get("destinationAirportCode", ""),
                 scheduledDepartureUtcMs=f.get("scheduledDepartureDateTimeUtcMs", 0),
                 status=f.get("status", ""),
+                economyPrice=f.get("economyPrice"),
+                firstClassPrice=f.get("firstClassPrice"),
             )
             for f in flights
         ]
     else:
         service = FlightService(session)
-        flights = service.search_flights(origin=origin, destination=destination, limit=limit)
+        flights = service.search_flights(origin=origin, destination=destination, departure_date=departure_date, limit=limit)
 
         items: list[FlightSummary] = [
             FlightSummary(
@@ -179,12 +183,47 @@ def search_flights(
                 destinationAirportCode=f.destination_airport_code,
                 scheduledDepartureUtcMs=f.scheduled_departure_utc_ms,
                 status=f.status,
+                economyPrice=f.economy_price,
+                firstClassPrice=f.first_class_price,
             )
             for f in flights
         ]
 
     meta = ResponseMeta(total=len(items), page=None, pageSize=None)
     return ResponseEnvelope(success=True, message="Flights found", data=items, meta=meta)
+
+
+@router.post(
+    "/flights/generate",
+    response_model=ResponseEnvelope[List[FlightSummary]],
+)
+def generate_flights(
+    payload: dict,
+    session: Session = Depends(get_db_session),
+) -> ResponseEnvelope[List[FlightSummary]]:
+    """Generar vuelos para una ruta específica."""
+    origin = payload.get("origin")
+    destination = payload.get("destination")
+    departure_date = payload.get("departureDate")
+
+    service = FlightService(session)
+    flights = service.generate_flights_for_route(origin, destination, departure_date)
+
+    items = [
+        FlightSummary(
+            id=f.id,
+            flightCode=f.flight_code,
+            originAirportCode=f.origin_airport_code,
+            destinationAirportCode=f.destination_airport_code,
+            scheduledDepartureUtcMs=f.scheduled_departure_utc_ms,
+            status=f.status,
+            economyPrice=f.economy_price,
+            firstClassPrice=f.first_class_price,
+        )
+        for f in flights
+    ]
+
+    return ResponseEnvelope(success=True, message="Flights generated", data=items)
 
 
 @router.get(
@@ -416,11 +455,15 @@ def get_optimal_routes(
             segments=segments,
         )
 
-    variants: List[RouteVariantInfo] = []
-    if path_cost:
-        variants.append(build_variant(path_cost, ROUTE_PRIMARY_CRITERION))
-    if path_time and path_time != path_cost:
-        variants.append(build_variant(path_time, ROUTE_SECONDARY_CRITERION))
+    # If a direct route exists, it should be returned exclusively.
+    if path_cost == [origin.strip().upper(), destination.strip().upper()] or path_time == [origin.strip().upper(), destination.strip().upper()]:
+        variants = [build_variant([origin.strip().upper(), destination.strip().upper()], ROUTE_PRIMARY_CRITERION)]
+    else:
+        variants = []
+        if path_cost:
+            variants.append(build_variant(path_cost, ROUTE_PRIMARY_CRITERION))
+        if path_time and path_time != path_cost:
+            variants.append(build_variant(path_time, ROUTE_SECONDARY_CRITERION))
 
     info = OptimalRoutesInfo(
         originAirportCode=origin.strip().upper(),
@@ -628,6 +671,7 @@ def create_reservation(
         event=op_result.event,
         operation_name="reserve_seat",
         operation_started_at_ms=now_ms,
+        wait_for_peer_acks=True,
     )
 
     if not final.confirmed:
@@ -869,6 +913,7 @@ def cancel_reservation(
         event=op_result.event,
         operation_name="cancel_reservation",
         operation_started_at_ms=now_ms,
+        wait_for_peer_acks=True,
     )
 
     if not final.confirmed:
@@ -1303,6 +1348,7 @@ def purchase_ticket(
         event=op_result.event,
         operation_name="purchase_ticket",
         operation_started_at_ms=now_ms,
+        wait_for_peer_acks=True,
     )
 
     if not final.confirmed:
@@ -1492,6 +1538,7 @@ def refund_request(
         event=op_result.event,
         operation_name="refund_request",
         operation_started_at_ms=now_ms,
+        wait_for_peer_acks=True,
     )
 
     if not final.confirmed:
@@ -2085,4 +2132,389 @@ def get_ticket_receipt(
         seatState=seat.seat_state if seat else None,
     )
     return ResponseEnvelope(success=True, message="Ticket receipt", data=info)
+
+
+# ---------------------------------------------------------------------------
+# Ticket cancellation
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/tickets/{ticket_id}/cancel",
+    response_model=ResponseEnvelope[TicketInfo],
+)
+def cancel_ticket(
+    ticket_id: UUID,
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[TicketInfo]:
+    """Cancelar un ticket PAID.
+    
+    Reglas:
+    - El ticket debe estar en estado PAID.
+    - El asiento asociado debe estar en estado SOLD.
+    - Operación de fuerte consistencia: requiere confirmación distribuida.
+    - Resultado: ticket → CANCELLED, asiento → AVAILABLE.
+    """
+    
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoTicketService()
+        result, error_code = service.cancel_ticket(
+            ticket_id=str(ticket_id),
+        )
+
+        if error_code == "TICKET_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Ticket not found",
+                errors=[ErrorItem(code="TICKET_NOT_FOUND", message="Ticket does not exist")],
+            )
+
+        if error_code == "TICKET_NOT_PAID":
+            return ResponseEnvelope(
+                success=False,
+                message="Ticket is not eligible for cancellation",
+                errors=[
+                    ErrorItem(
+                        code="TICKET_NOT_PAID",
+                        message="Only PAID tickets can be cancelled.",
+                    )
+                ],
+            )
+
+        if error_code == "SEAT_NOT_FOUND":
+            return ResponseEnvelope(
+                success=False,
+                message="Seat not found for ticket",
+                errors=[ErrorItem(code="SEAT_NOT_FOUND", message="Seat associated to ticket does not exist")],
+            )
+
+        ticket = result["ticket"]
+
+        info = TicketInfo(
+            id=ticket["_id"],
+            ticketNumber=ticket["ticketNumber"],
+            passengerId=ticket["passengerId"],
+            flightId=ticket["flightId"],
+            seatId=ticket["seatId"],
+            ticketStatus=ticket["ticketStatus"],
+        )
+
+        return ResponseEnvelope(success=True, message="Ticket cancelled", data=info)
+
+    ticket: Ticket | None = session.get(Ticket, ticket_id)
+    if not ticket:
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket not found",
+            errors=[ErrorItem(code="TICKET_NOT_FOUND", message="Ticket does not exist")],
+        )
+
+    if ticket.ticket_status != "PAID":
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket is not eligible for cancellation",
+            errors=[
+                ErrorItem(
+                    code="TICKET_NOT_PAID",
+                    message=f"Ticket status is {ticket.ticket_status!r}; only PAID tickets can be cancelled.",
+                )
+            ],
+        )
+
+    seat: Seat | None = session.get(Seat, ticket.seat_id)
+    if not seat:
+        return ResponseEnvelope(
+            success=False,
+            message="Seat not found for ticket",
+            errors=[ErrorItem(code="SEAT_NOT_FOUND", message="Seat associated to ticket does not exist")],
+        )
+
+    # Provisional state changes
+    seat_state_before = seat.seat_state
+    ticket.ticket_status = "CANCELLED"
+    seat.seat_state = "AVAILABLE"
+    session.flush()
+
+    # --- Distributed validation (strong consistency) ---
+    now_ms = utc_now_ms()
+    request_id = f"REQ-{uuid4().hex[:12].upper()}"
+    dos = get_distributed_operation_service()
+    try:
+        op_result = dos.start_distributed_operation(
+            request_id=request_id,
+            operation_name="cancel_ticket",
+            event_type="TICKET_CANCELLED",
+            flight_id=str(ticket.flight_id) if ticket.flight_id else "",
+            seat_id=str(seat.id),
+            seat_state_before=seat_state_before,
+            seat_state_after="AVAILABLE",
+            passenger_id=str(ticket.passenger_id),
+            ticket_id=str(ticket.id),
+            entity_type=ENTITY_TYPE_SEAT,
+            operation_started_at_ms=now_ms,
+        )
+    except (DistributedTimeoutError, DistributedOperationAbortError) as exc:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Distributed operation failed before replication",
+            errors=[ErrorItem(code="DISTRIBUTED_TIMEOUT", message=str(exc))],
+        )
+
+    if op_result.reverted:
+        session.rollback()
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket cancellation rejected: replication could not reach all nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_REPLICATION_FAILED", message=op_result.message)],
+        )
+
+    final = dos.finalize_distributed_operation(
+        request_id=request_id,
+        event=op_result.event,
+        operation_name="cancel_ticket",
+        operation_started_at_ms=now_ms,
+        wait_for_peer_acks=True,
+    )
+
+    if not final.confirmed:
+        session.rollback()
+        dos.clear_operation_state(op_result.distributed_event_id)
+        return ResponseEnvelope(
+            success=False,
+            message="Ticket cancellation could not be confirmed across nodes",
+            errors=[ErrorItem(code="DISTRIBUTED_NOT_CONFIRMED", message=final.message)],
+        )
+
+    # Confirmed — update seat audit fields and persist distributed event
+    seat.last_state_changed_at_utc_ms = now_ms
+    seat.last_state_changed_by_node_id = get_current_node_id()
+    seat.version = (seat.version or 0) + 1
+    if ticket.flight_id:
+        update_flight_seat_counters(
+            session.get(Flight, ticket.flight_id), seat.seat_class, seat_state_before, "AVAILABLE"
+        )
+
+    persist_distributed_event(
+        session,
+        event_type=op_result.event.eventType,
+        entity_type=op_result.event.entityType,
+        entity_id=op_result.event.entityId,
+        flight_id=op_result.event.flightId,
+        seat_id=op_result.event.seatId,
+        reservation_id=op_result.event.reservationId or "",
+        ticket_id=op_result.event.ticketId or "",
+        passenger_id=op_result.event.passengerId or "",
+        origin_node_id=op_result.event.originNodeId,
+        lamport_time=op_result.event.lamportTime,
+        vector_clock=list(op_result.event.vectorClock),
+        physical_timestamp_ms=op_result.event.physicalTimestamp,
+        payload_json=dict(op_result.event.payloadJson),
+        event_status="CONFIRMED",
+    )
+
+    session.commit()
+    dos.clear_operation_state(op_result.distributed_event_id)
+
+    info = TicketInfo(
+        id=ticket.id,
+        ticketNumber=ticket.ticket_number,
+        passengerId=ticket.passenger_id,
+        flightId=ticket.flight_id,
+        seatId=ticket.seat_id,
+        ticketStatus=ticket.ticket_status,
+    )
+
+    return ResponseEnvelope(success=True, message="Ticket cancelled", data=info)
+
+
+# ---------------------------------------------------------------------------
+# Ticket PDF generation
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/tickets/{ticket_id}/pdf",
+    response_class=None,
+)
+def generate_ticket_pdf(
+    ticket_id: UUID,
+    session: Session | None = Depends(get_optional_db_session),
+):
+    """Generar PDF de un ticket.
+    
+    Retorna el PDF como descarga con headers apropiados.
+    """
+    from io import BytesIO
+    from fastapi.responses import FileResponse
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import inch
+    
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoTicketReceiptService()
+        result = service.get_receipt(str(ticket_id))
+        if result is None:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+        
+        ticket = result["ticket"]
+        passenger = result["passenger"]
+        flight = result["flight"]
+        seat = result["seat"]
+        
+        ticket_number = ticket.get("ticketNumber", "N/A")
+        passenger_name = passenger.get("fullName", "N/A") if passenger else "N/A"
+        flight_code = flight.get("flightCode", "N/A") if flight else "N/A"
+        origin = flight.get("originAirportCode", "N/A") if flight else "N/A"
+        destination = flight.get("destinationAirportCode", "N/A") if flight else "N/A"
+        seat_number = seat.get("seatNumber", "N/A") if seat else "N/A"
+        price = ticket.get("pricePaid", 0)
+    else:
+        ticket: Ticket | None = session.get(Ticket, ticket_id)
+        if not ticket:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+
+        passenger: Passenger | None = session.get(Passenger, ticket.passenger_id)
+        flight: Flight | None = session.get(Flight, ticket.flight_id) if ticket.flight_id else None
+        seat: Seat | None = session.get(Seat, ticket.seat_id) if ticket.seat_id else None
+
+        ticket_number = ticket.ticket_number or "N/A"
+        passenger_name = passenger.full_name if passenger else "N/A"
+        flight_code = flight.flight_code if flight else "N/A"
+        origin = flight.origin_airport_code if flight else "N/A"
+        destination = flight.destination_airport_code if flight else "N/A"
+        seat_number = seat.seat_number if seat else "N/A"
+        price = ticket.price_paid or 0
+
+    # Create PDF
+    pdf_buffer = BytesIO()
+    doc = SimpleDocTemplate(pdf_buffer, pagesize=letter)
+    elements = []
+    
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        'CustomTitle',
+        parent=styles['Heading1'],
+        fontSize=24,
+        textColor=colors.HexColor('#2C3E50'),
+        spaceAfter=30,
+        alignment=1,  # center
+    )
+    
+    # Header
+    title = Paragraph("✈️ AEROLÍNEAS RAFAEL PABÓN", title_style)
+    elements.append(title)
+    elements.append(Spacer(1, 0.2 * inch))
+    
+    # Ticket Number
+    ticket_style = ParagraphStyle(
+        'TicketNum',
+        parent=styles['Normal'],
+        fontSize=14,
+        textColor=colors.HexColor('#34495E'),
+        alignment=1,
+    )
+    elements.append(Paragraph(f"<b>Número de Boleto:</b> {ticket_number}", ticket_style))
+    elements.append(Spacer(1, 0.15 * inch))
+    
+    # Passenger Info Table
+    passenger_data = [
+        ['<b>Pasajero</b>', passenger_name],
+        ['<b>Estado</b>', ticket.ticket_status if not cfg.node_id == "NODE_3" else ticket.get("ticketStatus", "N/A")],
+    ]
+    
+    passenger_table = Table(passenger_data, colWidths=[2*inch, 3.5*inch])
+    passenger_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#3498DB')),
+        ('TEXTCOLOR', (0, 0), (0, -1), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, -1), 11),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
+        ('TOPPADDING', (0, 0), (-1, -1), 12),
+        ('GRID', (0, 0), (-1, -1), 1, colors.black),
+    ]))
+    elements.append(passenger_table)
+    elements.append(Spacer(1, 0.2 * inch))
+    
+    # Flight Info
+    flight_data = [
+        ['<b>Vuelo</b>', flight_code],
+        ['<b>Origen</b>', origin],
+        ['<b>Destino</b>', destination],
+        ['<b>Asiento</b>', seat_number],
+        ['<b>Tarifa</b>', f"${price}"],
+    ]
+    
+    flight_table = Table(flight_data, colWidths=[2*inch, 3.5*inch])
+    flight_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#2ECC71')),
+        ('TEXTCOLOR', (0, 0), (0, -1), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, -1), 11),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
+        ('TOPPADDING', (0, 0), (-1, -1), 12),
+        ('GRID', (0, 0), (-1, -1), 1, colors.black),
+    ]))
+    elements.append(flight_table)
+    elements.append(Spacer(1, 0.3 * inch))
+    
+    # Footer
+    footer_style = ParagraphStyle(
+        'Footer',
+        parent=styles['Normal'],
+        fontSize=9,
+        textColor=colors.HexColor('#7F8C8D'),
+        alignment=1,
+    )
+    elements.append(Paragraph("Gracias por viajar con nosotros", footer_style))
+    
+    # Build PDF
+    doc.build(elements)
+    pdf_buffer.seek(0)
+    
+    return FileResponse(
+        pdf_buffer,
+        media_type="application/pdf",
+        filename=f"ticket_{ticket_number}.pdf",
+        headers={"Content-Disposition": f"attachment; filename=ticket_{ticket_number}.pdf"}
+    )
 #heriberto vargas
+
+
+@router.get("/health")
+def health() -> dict:
+    cfg = get_config()
+    out: dict = {
+        "nodeId": cfg.node_id,
+        "postgres": None,
+        "mongo": False,
+        "publicRoutesLoaded": True,
+        "internalRoutesLoaded": True,
+    }
+
+    factory = get_session_factory()
+    if factory is None:
+        out["postgres"] = None
+    else:
+        try:
+            with factory() as s:
+                s.execute(text("SELECT 1"))
+            out["postgres"] = True
+        except Exception as e:
+            out["postgres"] = False
+            out["postgresError"] = str(e)
+
+    try:
+        mongo_client().admin.command("ping")
+        out["mongo"] = True
+    except Exception as e:
+        out["mongo"] = False
+        out["mongoError"] = str(e)
+
+    return out

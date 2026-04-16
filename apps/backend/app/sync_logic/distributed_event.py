@@ -120,6 +120,9 @@ class DistributedEvent:
             "targetNodeId": self.targetNodeId,
         }
 
+        if self.eventStatus == "APPLIED":
+            self.eventStatus = "APPLIED_REMOTE"
+
         for field_name, value in string_fields.items():
             _validate_string_field(field_name, value)
 

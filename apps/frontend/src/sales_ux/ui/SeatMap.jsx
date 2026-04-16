@@ -1,5 +1,7 @@
 import { useState, useEffect } from "react";
-import { apiGetSeats, apiCreateReservation, apiPurchaseTicket, apiGetPassengerByPassport, apiGetFlight } from "../../shared/api.js";
+import { apiGetSeats, apiCreateReservation, apiPurchaseTicket, apiGetPassengerByPassport, apiGetFlight, apiGetTicketReceipt } from "../../shared/api.js";
+import TicketCard from "./TicketCard.jsx";
+import { addTicketToWallet } from "../../shared/walletStorage.js";
 
 export default function SeatMap({ flightId, onBack, selectedCountry }) {
   const [locale, setLocale] = useState("ES");
@@ -10,6 +12,8 @@ export default function SeatMap({ flightId, onBack, selectedCountry }) {
   const [seatClassFilter, setSeatClassFilter] = useState("Económica");
   const [passengerInfo, setPassengerInfo] = useState({ passportNumber: "", fullName: "", email: "" });
   const [loading, setLoading] = useState(true);
+  const [purchasedTicket, setPurchasedTicket] = useState(null);
+  const [showTicketModal, setShowTicketModal] = useState(false);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -73,9 +77,44 @@ export default function SeatMap({ flightId, onBack, selectedCountry }) {
       if (seatsResponse.success) {
         setSeats(seatsResponse.data);
       }
+      
+      // If it was a purchase (comprar), fetch and display ticket
+      if (action === 'comprar') {
+        const ticketId = response.data?.id;
+        if (ticketId) {
+          const ticketResponse = await apiGetTicketReceipt(ticketId);
+          if (ticketResponse.success) {
+            const ticketData = ticketResponse.data;
+            setPurchasedTicket(ticketData);
+            
+            // Add to wallet
+            addTicketToWallet({
+              id: ticketData.ticketId,
+              ticketNumber: ticketData.ticketNumber,
+              ticketStatus: ticketData.ticketStatus,
+              fullName: ticketData.fullName,
+              email: ticketData.email,
+              passportNumber: ticketData.passportNumber,
+              flightCode: ticketData.flightCode,
+              originAirportCode: ticketData.originAirportCode,
+              destinationAirportCode: ticketData.destinationAirportCode,
+              scheduledDepartureUtcMs: ticketData.scheduledDepartureUtcMs,
+              seatNumber: ticketData.seatNumber,
+              seatClass: ticketData.seatClass,
+              pricePaid: ticketData.pricePaid,
+              issuedAtUtcMs: ticketData.issuedAtUtcMs,
+            });
+            
+            setShowTicketModal(true);
+          }
+        }
+      }
+      
       setShowPurchaseModal(false);
       setSelectedSeat(null);
-      alert(`${action === 'comprar' ? 'Compra' : 'Reserva'} exitosa`);
+      if (action === 'reservar') {
+        alert('Reserva exitosa');
+      }
     } else {
       alert(`Error: ${response.errors[0].message}`);
     }
@@ -299,6 +338,68 @@ export default function SeatMap({ flightId, onBack, selectedCountry }) {
           passengerInfo={passengerInfo}
           setPassengerInfo={setPassengerInfo}
         />
+      )}
+
+      {showTicketModal && purchasedTicket && (
+        <div style={{
+          position: "fixed",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: "rgba(0, 0, 0, 0.6)",
+          display: "flex",
+          justifyContent: "center",
+          alignItems: "center",
+          zIndex: 2000,
+          padding: "1rem",
+        }}>
+          <div style={{
+            background: "white",
+            borderRadius: "12px",
+            padding: "2rem",
+            maxWidth: "600px",
+            maxHeight: "90vh",
+            overflowY: "auto",
+            boxShadow: "0 10px 40px rgba(0, 0, 0, 0.3)",
+          }}>
+            <h2 style={{ marginTop: 0, marginBottom: "1rem", color: "#2c3e50" }}>
+              ✅ ¡Compra Exitosa!
+            </h2>
+            <p style={{ marginBottom: "1.5rem", color: "#555" }}>
+              Tu boleto ha sido emitido. Puedes descargarlo como PDF o guardarlo en tu billetera.
+            </p>
+            
+            <TicketCard
+              ticket={purchasedTicket}
+              locale={locale}
+              onCancelled={() => setShowTicketModal(false)}
+            />
+            
+            <div style={{
+              display: "flex",
+              gap: "1rem",
+              marginTop: "1.5rem",
+              justifyContent: "center",
+            }}>
+              <button
+                onClick={() => setShowTicketModal(false)}
+                style={{
+                  padding: "0.75rem 1.5rem",
+                  backgroundColor: "#3498db",
+                  color: "white",
+                  border: "none",
+                  borderRadius: "6px",
+                  fontSize: "1rem",
+                  fontWeight: "600",
+                  cursor: "pointer",
+                }}
+              >
+                Continuar Buscando
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

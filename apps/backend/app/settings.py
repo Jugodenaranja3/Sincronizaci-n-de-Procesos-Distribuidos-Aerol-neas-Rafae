@@ -20,8 +20,8 @@ class AppConfig(BaseSettings):
     )
 
     node_id: str = Field(default="NODE_1", alias="NODE_ID")
-    postgres_url_node_1: str | None = Field(default=None, alias="POSTGRES_URL_NODE_1")
-    postgres_url_node_2: str | None = Field(default=None, alias="POSTGRES_URL_NODE_2")
+    postgres_url_node_1: str | None = Field(default="postgresql+psycopg://arp:arp_dev_secret@localhost:55432/arp_node1", alias="POSTGRES_URL_NODE_1")
+    postgres_url_node_2: str | None = Field(default="postgresql+psycopg://arp:arp_dev_secret@localhost:55433/arp_node2", alias="POSTGRES_URL_NODE_2")
     mongodb_url: str = Field(default="mongodb://localhost:27017", alias="MONGODB_URL")
     mongodb_db_name: str = Field(default="arp_node3", alias="MONGODB_DB_NAME")
     backend_host: str = Field(default="0.0.0.0", alias="BACKEND_HOST")

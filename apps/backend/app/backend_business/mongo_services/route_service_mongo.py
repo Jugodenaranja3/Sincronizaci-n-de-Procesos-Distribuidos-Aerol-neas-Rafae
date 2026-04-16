@@ -112,6 +112,10 @@ class MongoRouteService:
         repo = MongoRouteRepository(edges)
         graph, by_pair = repo.load_graph()
 
+        direct_edge = by_pair.get((origin, destination))
+        if direct_edge is not None:
+            return [origin, destination], [origin, destination], by_pair
+
         path_cost = self._dijkstra(graph, origin, destination, weight="cost")
         path_time = self._dijkstra(graph, origin, destination, weight="time")
 

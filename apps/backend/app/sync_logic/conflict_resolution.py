@@ -118,8 +118,8 @@ def choose_winner_for_concurrent_events(
     event_a: DistributedEvent,
     event_b: DistributedEvent,
 ) -> tuple[DistributedEvent, DistributedEvent]:
-    if not are_concurrent(event_a, event_b):
-        raise ValueError("Tiebreaker must be used only for concurrent events")
+    if not (are_concurrent(event_a, event_b) or are_equal_in_causality(event_a, event_b)):
+        raise ValueError("Tiebreaker must be used only for concurrent or equal-causal events")
 
     result = compare_by_tiebreaker(event_a, event_b)
 

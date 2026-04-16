@@ -37,6 +37,7 @@ DEFAULTS = {
     "NODE_1_BASE_URL": "http://127.0.0.1:8001",
     "NODE_2_BASE_URL": "http://127.0.0.1:8002",
     "NODE_3_BASE_URL": "http://127.0.0.1:8003",
+    "DISTRIBUTED_TIMEOUT_SECONDS": "30",
 }
 
 NODE_CONFIGS = [
@@ -71,6 +72,14 @@ def _node_env(node_config: dict) -> dict[str, str]:
 
 def main() -> None:
     processes: list[subprocess.Popen] = []
+    shutdown_event = False
+
+    def signal_handler(signum, frame):
+        nonlocal shutdown_event
+        shutdown_event = True
+
+    # Register signal handler for graceful shutdown
+    signal.signal(signal.SIGINT, signal_handler)
 
     try:
         for cfg in NODE_CONFIGS:
@@ -101,23 +110,46 @@ def main() -> None:
         print("  NODE_3 → http://127.0.0.1:8003/health")
         print()
 
-        # Wait until interrupted
-        for proc in processes:
-            proc.wait()
+        # Monitor processes until shutdown signal
+        while not shutdown_event:
+            # Check if any process has died unexpectedly
+            for i, proc in enumerate(processes):
+                if proc.poll() is not None:
+                    cfg = NODE_CONFIGS[i]
+                    print(f"\nWARNING: {cfg['NODE_ID']} (PID {proc.pid}) has exited with code {proc.returncode}")
+                    
+            time.sleep(0.5)
 
     except KeyboardInterrupt:
         print("\nShutting down all nodes ...")
+        shutdown_event = True
         for proc in processes:
             try:
-                proc.send_signal(signal.SIGTERM)
+                if sys.platform == "win32":
+                    # Windows: use CTRL_C_EVENT
+                    proc.send_signal(signal.CTRL_C_EVENT)
+                else:
+                    # Unix: use SIGTERM
+                    proc.send_signal(signal.SIGTERM)
+            except Exception as e:
+                print(f"Error sending signal to process {proc.pid}: {e}")
+            
+        # Wait for graceful shutdown
+        time.sleep(2)
+        for proc in processes:
+            try:
+                if proc.poll() is None:  # Still running
+                    proc.kill()
             except Exception:
                 pass
+        print("All nodes stopped.")
+    except Exception as e:
+        print(f"Unexpected error: {e}")
         for proc in processes:
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
                 proc.kill()
-        print("All nodes stopped.")
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

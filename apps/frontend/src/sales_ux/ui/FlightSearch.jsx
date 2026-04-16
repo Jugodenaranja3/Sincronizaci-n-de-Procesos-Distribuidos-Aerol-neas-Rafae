@@ -1,6 +1,9 @@
 import { useState, useEffect } from "react";
 import { countriesByContinent } from "../api_state/mockData.js";
-import { setApiBaseUrl, apiListAirports, apiSearchFlights } from "../../shared/api.js";
+import { setApiBaseUrl, apiListAirports, apiSearchFlights, apiGenerateFlights } from "../../shared/api.js";
+import { t } from "../../shared/i18n.js";
+import { getMinDateForDateInput, formatFlightDate, isDateInPast } from "../../shared/dateUtils.js";
+import { getNodeForContinent } from "../../shared/continentNodeMap.js";
 import SeatMap from "./SeatMap.jsx";
 
 export default function FlightSearch() {
@@ -20,6 +23,7 @@ export default function FlightSearch() {
   const [airports, setAirports] = useState([]);
   const [loadingAirports, setLoadingAirports] = useState(false);
   const [airportsError, setAirportsError] = useState("");
+  const [cachedFlightsMessage, setCachedFlightsMessage] = useState("");
 
   useEffect(() => {
     const fetchAirports = async () => {
@@ -46,44 +50,81 @@ export default function FlightSearch() {
   }, [selectedCountry]);
 
   const handleChange = (e) => {
-    setSearchParams({ ...searchParams, [e.target.name]: e.target.value });
+    const { name, value } = e.target;
+    
+    // Validate date is not in the past
+    if (name === "departureDate" && value && isDateInPast(new Date(value).getTime())) {
+      alert(t("search.past_date_error", locale));
+      return;
+    }
+    
+    setSearchParams({ ...searchParams, [name]: value });
   };
 
   const handleSearch = async () => {
     if (!searchParams.origin || !searchParams.destination) return;
 
-    const response = await apiSearchFlights({
+    setCachedFlightsMessage("");
+
+    const params = {
       origin: searchParams.origin,
       destination: searchParams.destination,
-      limit: 50,
-    });
+    };
+    if (searchParams.departureDate) {
+      params.departureDate = searchParams.departureDate;
+    }
 
-    if (response.success) {
-      setResults(response.data || []);
+    const response = await apiSearchFlights(params);
+    if (response.success && Array.isArray(response.data)) {
+      if (response.data.length > 0) {
+        setResults(response.data);
+        setCachedFlightsMessage("Se encontraron o generaron vuelos para esta ruta.");
+      } else {
+        const generateResponse = await apiGenerateFlights(params);
+        if (generateResponse.success && Array.isArray(generateResponse.data)) {
+          setResults(generateResponse.data);
+          setCachedFlightsMessage(generateResponse.data.length > 0 ? "Se generaron vuelos automáticamente para esta ruta." : "No se pudieron generar vuelos.");
+        } else {
+          setResults([]);
+          setCachedFlightsMessage("No se pudo buscar ni generar vuelos. Inténtalo de nuevo.");
+        }
+      }
     } else {
       setResults([]);
+      setCachedFlightsMessage("No se pudo buscar vuelos. Inténtalo de nuevo.");
     }
 
     setSearched(true);
   };
 
-  const handleSelectFlight = (flight) => {
-    setSelectedFlight(flight);
+  const handleSelectFlight = async (item) => {
+    if (item?.id) {
+      setSelectedFlight(item);
+      return;
+    }
+
+    const origin = item.segments[0]?.originAirportCode;
+    const destination = item.segments[item.segments.length - 1]?.destinationAirportCode;
+    const response = await apiGenerateFlights({
+      origin,
+      destination,
+      departureDate: searchParams.departureDate || new Date().toISOString().split('T')[0],
+    });
+    if (response.success && Array.isArray(response.data) && response.data.length > 0) {
+      setSelectedFlight(response.data[0]);
+    } else {
+      alert("No se pudo generar el vuelo. Inténtalo de nuevo.");
+    }
   };
+
 
   const handleBackToSearch = () => {
     setSelectedFlight(null);
   };
 
   const formatUtcTime = (utcMs) => {
-    if (!utcMs) return "N/A";
-    const date = new Date(utcMs);
-    return date.toLocaleString("es-ES", {
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const localeCode = locale === "EN" ? "en-US" : "es-ES";
+    return formatFlightDate(utcMs, localeCode);
   };
 
   if (selectedFlight) {
@@ -125,7 +166,7 @@ export default function FlightSearch() {
               onClick={() => setShowContinentDropdown(!showContinentDropdown)}
               style={{ cursor: 'pointer' }}
             >
-              {selectedContinent || "Seleccionar Continente"} ▾
+              {selectedContinent || t("header.continent", locale)} ▾
             </span>
             {showContinentDropdown && (
               <div className="country-dropdown">
@@ -152,7 +193,7 @@ export default function FlightSearch() {
                   onClick={() => setShowCountryDropdown(!showCountryDropdown)}
                   style={{ cursor: 'pointer', marginLeft: '0.5rem' }}
                 >
-                  {selectedCountry ? selectedCountry.name : "Seleccionar País"} ▾
+                  {selectedCountry ? selectedCountry.name : t("header.country", locale)} ▾
                 </span>
                 {showCountryDropdown && (
                   <div className="country-dropdown">
@@ -175,9 +216,9 @@ export default function FlightSearch() {
               </>
             )}
           </div>
-          <a href="#">Viajes</a>
-          <a href="#">Elévate</a>
-          <a href="#">Centro de Ayuda</a>
+          <a href="#">{t("header.trips", locale)}</a>
+          <a href="#">{t("header.elite", locale)}</a>
+          <a href="#">{t("header.help", locale)}</a>
         </nav>
       </header>
 
@@ -188,13 +229,13 @@ export default function FlightSearch() {
               type="button"
               className="search-tab active"
             >
-              Compra
+              {t("search.buy", locale)}
             </button>
           </div>
 
           <div className="search-grid">
             <div className="field-block">
-              <label htmlFor="origin">Origen</label>
+              <label htmlFor="origin">{t("search.origin", locale)}</label>
               <select
                 id="origin"
                 name="origin"
@@ -203,10 +244,10 @@ export default function FlightSearch() {
                 className="input-field"
               >
                 <option value="">
-                  {loadingAirports ? "Cargando aeropuertos..." : "Selecciona origen"}
+                  {loadingAirports ? t("search.loading_airports", locale) : t("search.select_origin", locale)}
                 </option>
                 {airports.length === 0 && !loadingAirports && selectedCountry && (
-                  <option value="" disabled>No hay aeropuertos disponibles</option>
+                  <option value="" disabled>{t("search.no_airports", locale)}</option>
                 )}
                 {airports.map((airport) => (
                   <option key={airport.code} value={airport.code}>
@@ -217,7 +258,7 @@ export default function FlightSearch() {
             </div>
 
             <div className="field-block">
-              <label htmlFor="destination">Destino</label>
+              <label htmlFor="destination">{t("search.destination", locale)}</label>
               <select
                 id="destination"
                 name="destination"
@@ -226,10 +267,10 @@ export default function FlightSearch() {
                 className="input-field"
               >
                 <option value="">
-                  {loadingAirports ? "Cargando aeropuertos..." : "Selecciona destino"}
+                  {loadingAirports ? t("search.loading_airports", locale) : t("search.select_destination", locale)}
                 </option>
                 {airports.length === 0 && !loadingAirports && selectedCountry && (
-                  <option value="" disabled>No hay aeropuertos disponibles</option>
+                  <option value="" disabled>{t("search.no_airports", locale)}</option>
                 )}
                 {airports.map((airport) => (
                   <option key={airport.code} value={airport.code}>
@@ -241,16 +282,17 @@ export default function FlightSearch() {
 
             {airports.length === 0 && !loadingAirports && (
               <div style={{ fontSize: '0.85rem', color: '#666', marginTop: '0.5rem' }}>
-                {airportsError || "No se han cargado aeropuertos. Selecciona un país y espera a que termine la carga."}
+                {airportsError || t("search.error_loading_airports", locale)}
               </div>
             )}
 
             <div className="field-block">
-              <label htmlFor="departureDate">Fecha de vuelo</label>
+              <label htmlFor="departureDate">{t("search.departure_date", locale)}</label>
               <input
                 id="departureDate"
                 name="departureDate"
                 type="date"
+                min={getMinDateForDateInput()}
                 value={searchParams.departureDate}
                 onChange={handleChange}
                 className="input-field"
@@ -265,7 +307,7 @@ export default function FlightSearch() {
                 onClick={handleSearch}
                 disabled={!searchParams.origin || !searchParams.destination || airports.length === 0}
               >
-                Buscar vuelo
+                {t("search.search_btn", locale)}
               </button>
             </div>
           </div>
@@ -274,54 +316,94 @@ export default function FlightSearch() {
 
       {searched && (
         <section className="results-panel">
+          {cachedFlightsMessage && (
+            <div style={{ 
+              backgroundColor: "#e3f2fd", 
+              border: "1px solid #1976d2", 
+              borderRadius: "4px",
+              color: "#1976d2",
+              padding: "0.75rem",
+              marginBottom: "1rem",
+              fontSize: "0.9rem"
+            }}>
+              ℹ️ {cachedFlightsMessage}
+            </div>
+          )}
           {results.length === 0 ? (
             <div className="result-card">
-              <p>No se encontraron vuelos para los criterios seleccionados.</p>
+              <p>{t("results.no_flights", locale)}</p>
             </div>
           ) : (
-            results.map((flight) => (
-              <article key={flight.id} className="result-card">
-                <div className="result-header">
-                  <div style={{ flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.5rem' }}>
-                      <h3 style={{ margin: 0 }}>{flight.flightCode}</h3>
-                      <span style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '0.5rem',
-                        color: '#555',
-                        fontSize: '0.9rem',
-                      }}>
-                        {flight.status || 'Status desconocido'}
-                      </span>
-                    </div>
-                    <div className="result-meta">
-                      <span><strong>{flight.originAirportCode}</strong> → {flight.destinationAirportCode}</span>
-                      <span>Salida {formatUtcTime(flight.scheduledDepartureUtcMs)}</span>
-                    </div>
-                  </div>
-                  <div style={{ textAlign: "right" }}>
-                    <p style={{ margin: 0, fontSize: "1.25rem", fontWeight: 700, color: "var(--primary)" }}>
-                      {flight.status === 'CANCELLED' ? 'Cancelado' : 'Disponible'}
-                    </p>
-                    <small style={{ color: "var(--muted)" }}>{flight.status || 'Estado de vuelo'}</small>
-                  </div>
-                </div>
+            results.map((item, index) => {
+              const isFlightSummary = Boolean(item?.flightCode);
+              const departure = item?.scheduledDepartureUtcMs ? formatUtcTime(item.scheduledDepartureUtcMs) : "";
+              const cardStyle = {
+                backgroundColor: isFlightSummary ? '#ffffff' : '#FFF8F0',
+                border: '2px solid #dcdcdc',
+                boxShadow: '0 4px 12px rgba(0, 0, 0, 0.06)',
+                borderRadius: '12px',
+                padding: '1.25rem',
+                marginBottom: '1.25rem',
+              };
 
-                <div className="result-meta" style={{ marginTop: "1rem" }}>
-                  <span>Vuelo: {flight.flightCode}</span>
-                  <span>Estado: {flight.status || 'N/A'}</span>
-                </div>
+              return (
+                <div key={index}>
+                  <article className="result-card" style={cardStyle}>
+                    <div className="result-header">
+                      <div style={{ flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.5rem' }}>
+                          <h3 style={{ margin: 0 }}>{isFlightSummary ? item.flightCode : item.criterion}</h3>
+                        </div>
+                        <div className="result-meta">
+                          <span><strong>{item.originAirportCode || searchParams.origin}</strong> → {item.destinationAirportCode || searchParams.destination}</span>
+                          {departure ? <span>{departure}</span> : null}
+                        </div>
+                      </div>
+                    </div>
 
-                <div className="result-actions">
-                  <button type="button" onClick={() => handleSelectFlight(flight)}>
-                    Seleccionar
-                  </button>
+                    <div className="result-meta" style={{ marginTop: "1rem" }}>
+                      {isFlightSummary ? (
+                        <>
+                          <span>Precio Económica: ${item.economyPrice}</span>
+                          <span>Precio Primera Clase: ${item.firstClassPrice}</span>
+                          <span>Estado: {item.status}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>Precio Económica: ${item.totalCost}</span>
+                          <span>Precio Primera Clase: ${item.totalFirstClassCost}</span>
+                        </>
+                      )}
+                    </div>
+
+                    {isFlightSummary ? null : (
+                      <div style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                        {(item.segments || []).map((segment, segIndex) => (
+                          <div key={segIndex} style={{ color: '#555' }}>
+                            {segment.originAirportCode} → {segment.destinationAirportCode}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="button-primary"
+                      onClick={() => handleSelectFlight(item)}
+                      style={{ marginTop: '1rem' }}
+                    >
+                      Seleccionar Vuelo
+                    </button>
+                  </article>
                 </div>
-              </article>
-            ))
+              );
+            })
           )}
         </section>
+      )}
+
+      {selectedFlight && (
+        <SeatMap flight={selectedFlight} onBack={handleBackToSearch} />
       )}
     </div>
   );
