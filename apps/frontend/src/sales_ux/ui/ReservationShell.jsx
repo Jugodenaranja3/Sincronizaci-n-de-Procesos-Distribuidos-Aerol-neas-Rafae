@@ -2,7 +2,7 @@ import { useMemo, useState, useEffect } from "react";
 import { useSalesRoutePlanning, useFlightSeatSelection } from "../api_state/salesState.js";
 
 const AIRPORT_CODES = [
-  "ATL", "PEK", "LON", "MAD", "DXB", "SIN", "TYO", "LAX", "FRA", "CAN", "SAO", "IST", "AMS", "PAR",
+  "ATL", "PEK", "LON", "MAD", "DXB", "SIN", "TYO", "LAX", "FRA", "CAN", "SAO", "IST", "AMS", "PAR", "DFW",
 ];
 
 const ENTRY_CONTEXT_STORAGE_KEY = "arp.entry.context.v1";
@@ -67,6 +67,11 @@ export default function ReservationShell() {
   const [actionLoading, setActionLoading] = useState(null);
   const [entryContext, setEntryContext] = useState(null);
   const [showEntryModal, setShowEntryModal] = useState(false);
+  const [passengerForm, setPassengerForm] = useState({
+    fullName: "",
+    passportNumber: "",
+    email: "",
+  });
 
   const searchState = useSalesRoutePlanning();
   const seatState = useFlightSeatSelection(selectedFlightId);
@@ -132,6 +137,25 @@ export default function ReservationShell() {
     setShowEntryModal(false);
   }
 
+  function resolveOperationErrorMessage(env) {
+    const code = env?.errors?.[0]?.code;
+    const raw = env?.errors?.[0]?.message || env?.message || "Error";
+
+    if (code === "DISTRIBUTED_REPLICATION_FAILED" || String(raw).includes("replication has failures")) {
+      return language === "ES"
+        ? "No se pudo confirmar la reserva/compra en todos los nodos. Levanta NODE_2 y NODE_3 (puertos 8002 y 8003) o ejecuta start_all_nodes.py."
+        : "Reservation/purchase could not be confirmed on all nodes. Start NODE_2 and NODE_3 (ports 8002 and 8003) or run start_all_nodes.py.";
+    }
+
+    if (code === "DISTRIBUTED_TIMEOUT") {
+      return language === "ES"
+        ? "La operacion distribuida expiro por timeout. Reintenta con los 3 nodos activos."
+        : "Distributed operation timed out. Retry with all 3 nodes active.";
+    }
+
+    return raw;
+  }
+
   async function handleSearch() {
     setSelectedFlightId(null);
     setSelectedRouteKey(null);
@@ -148,12 +172,30 @@ export default function ReservationShell() {
       return;
     }
 
+    const fullName = String(passengerForm.fullName || "").trim();
+    const passportNumber = String(passengerForm.passportNumber || "").trim().toUpperCase();
+    const email = String(passengerForm.email || "").trim();
+
+    if (!fullName || !passportNumber) {
+      alert(language === "ES"
+        ? "Completa nombre y pasaporte para reservar."
+        : "Please complete full name and passport to reserve.");
+      return;
+    }
+
+    if (email && !email.includes("@")) {
+      alert(language === "ES"
+        ? "Correo invalido."
+        : "Invalid email.");
+      return;
+    }
+
     const payload = {
       flightId: seatState.flight.id,
       seatNumber: selectedSeat.seatNumber,
-      passportNumber: "AUTO-UX-001",
-      fullName: "Usuario Demo",
-      email: "demo@arp.local",
+      passportNumber,
+      fullName,
+      email: email || null,
       entryCity: entryContext.entryCity,
       entryNodeId: entryContext.entryNodeId,
     };
@@ -161,7 +203,7 @@ export default function ReservationShell() {
     setActionLoading("reserve");
     try {
       const env = await seatState.reserve(payload);
-      const backendMessage = env?.errors?.[0]?.message || env?.message || "Error";
+      const backendMessage = resolveOperationErrorMessage(env);
       alert(env.success ? (language === "ES" ? `Reserva OK: ${env.data?.id}` : `Reservation OK: ${env.data?.id}`) : `Error: ${backendMessage}`);
     } finally {
       await seatState.refresh();
@@ -176,12 +218,30 @@ export default function ReservationShell() {
       return;
     }
 
+    const fullName = String(passengerForm.fullName || "").trim();
+    const passportNumber = String(passengerForm.passportNumber || "").trim().toUpperCase();
+    const email = String(passengerForm.email || "").trim();
+
+    if (!fullName || !passportNumber) {
+      alert(language === "ES"
+        ? "Completa nombre y pasaporte para comprar."
+        : "Please complete full name and passport to purchase.");
+      return;
+    }
+
+    if (email && !email.includes("@")) {
+      alert(language === "ES"
+        ? "Correo invalido."
+        : "Invalid email.");
+      return;
+    }
+
     const payload = {
       flightId: seatState.flight.id,
       seatNumber: selectedSeat.seatNumber,
-      passportNumber: "AUTO-UX-001",
-      fullName: "Usuario Demo",
-      email: "demo@arp.local",
+      passportNumber,
+      fullName,
+      email: email || null,
       entryCity: entryContext.entryCity,
       entryNodeId: entryContext.entryNodeId,
     };
@@ -189,7 +249,7 @@ export default function ReservationShell() {
     setActionLoading("purchase");
     try {
       const env = await seatState.purchase(payload);
-      const backendMessage = env?.errors?.[0]?.message || env?.message || "Error";
+      const backendMessage = resolveOperationErrorMessage(env);
       alert(env.success ? (language === "ES" ? `Compra OK: ${env.data?.ticketNumber || env.data?.id}` : `Purchase OK: ${env.data?.id}`) : `Error: ${backendMessage}`);
     } finally {
       await seatState.refresh();
@@ -709,6 +769,32 @@ export default function ReservationShell() {
                              {seatState.error && <p style={{ margin: 0, fontSize: "0.9rem", color: "#ef4444" }}>{seatState.error}</p>}
                              {seatState.flight && !seatState.loading && (
                                <div>
+                                 <p style={{ margin: "0 0 0.35rem 0", fontSize: "0.92rem", color: "#334155", fontWeight: 600 }}>
+                                   {language === "ES" ? "Datos del pasajero" : "Passenger details"}
+                                 </p>
+                                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: "0.5rem", marginBottom: "0.6rem", maxWidth: "560px" }}>
+                                   <input
+                                     type="text"
+                                     placeholder={language === "ES" ? "Nombre completo" : "Full name"}
+                                     value={passengerForm.fullName}
+                                     onChange={(e) => setPassengerForm((prev) => ({ ...prev, fullName: e.target.value }))}
+                                     style={{ border: "1px solid #cbd5e1", borderRadius: "8px", padding: "0.45rem 0.6rem", background: "#fff" }}
+                                   />
+                                   <input
+                                     type="text"
+                                     placeholder={language === "ES" ? "Pasaporte" : "Passport"}
+                                     value={passengerForm.passportNumber}
+                                     onChange={(e) => setPassengerForm((prev) => ({ ...prev, passportNumber: e.target.value }))}
+                                     style={{ border: "1px solid #cbd5e1", borderRadius: "8px", padding: "0.45rem 0.6rem", background: "#fff" }}
+                                   />
+                                   <input
+                                     type="email"
+                                     placeholder={language === "ES" ? "Correo (opcional)" : "Email (optional)"}
+                                     value={passengerForm.email}
+                                     onChange={(e) => setPassengerForm((prev) => ({ ...prev, email: e.target.value }))}
+                                     style={{ border: "1px solid #cbd5e1", borderRadius: "8px", padding: "0.45rem 0.6rem", background: "#fff" }}
+                                   />
+                                 </div>
                                  <p style={{ margin: "0 0 0.35rem 0", fontSize: "0.92rem", color: "#334155", fontWeight: 600 }}>
                                    {language === "ES" ? "Asientos reales del vuelo seleccionado" : "Real seats for selected flight"}
                                  </p>
