@@ -15,14 +15,17 @@ en **ambos** archivos de coste.  El archivo de tiempo es complementario.
 
 ---
 
-## Dataset de pasajeros (`passengers.csv`) — a añadir cuando esté disponible
+## Dataset de pasajeros (`passengers.csv`)
 
-Este archivo **no está incluido en el repositorio**.  Cuando el equipo lo tenga
-preparado, colocarlo aquí como `data/input/passengers.csv` y ejecutar:
+`load_all.py` ahora carga pasajeros automáticamente desde `data/input/passengers.csv`
+durante la corrida principal.
 
 ```
-python scripts/data_load/load_passengers.py
+python scripts/data_load/load_all.py --skip-validations
 ```
+
+`load_passengers.py` sigue disponible como script auxiliar para recargar solo
+pasajeros cuando sea necesario.
 
 ### Formato esperado
 
@@ -49,6 +52,5 @@ EF345678,María García,maria@example.com
 
 - La carga es **idempotente**: los pasajeros ya presentes en la BD se saltan por
   `passport_number`; no se duplican ni se sobreescriben.
-- Se carga en **NODE_1 y NODE_2** (PostgreSQL).  NODE_3 (MongoDB) no tiene tabla
-  de pasajeros.
+- Se carga en **NODE_1, NODE_2 y NODE_3** durante `load_all.py`.
 - El script admite `--passengers-csv <ruta>` para apuntar a otro fichero.

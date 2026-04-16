@@ -6,15 +6,21 @@ from typing import List
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import Select, select
+from sqlalchemy import Select, create_engine, func, select, text
 from sqlalchemy.orm import Session
 
 from .schemas import (
+    DashboardTicketItem,
     DashboardSummaryInfo,
+    EntryCityAnalyticsItem,
     ErrorItem,
+    FlightStatusBreakdownItem,
     FlightDashboardInfo,
     FlightDetail,
     FlightSummary,
+    InputsOverviewInfo,
+    MatrixRouteItem,
+    NodeDatabaseStatusInfo,
     OptimalRoutesInfo,
     PassengerCreate,
     PassengerInfo,
@@ -24,7 +30,9 @@ from .schemas import (
     ResponseMeta,
     RouteSegmentInfo,
     RouteVariantInfo,
+    SeatAssignmentInfo,
     SeatInfo,
+    SyncMetricsInfo,
     TicketInfo,
     TicketPurchaseCreate,
     TicketReceiptInfo,
@@ -1051,6 +1059,99 @@ def list_passengers_for_flight(
     return ResponseEnvelope(success=True, message="Flight passengers", data=items, meta=meta)
 
 
+@router.get(
+    "/flights/{flight_id}/seat-assignments",
+    response_model=ResponseEnvelope[list[SeatAssignmentInfo]],
+)
+def list_seat_assignments_for_flight(
+    flight_id: UUID,
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[list[SeatAssignmentInfo]]:
+    """List seat owner details for RESERVED/SOLD/REFUND seats in a flight."""
+
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoFlightPassengerService()
+        assignments = service.list_seat_assignments_for_flight(str(flight_id))
+        items = [SeatAssignmentInfo(**a) for a in assignments]
+        meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+        return ResponseEnvelope(success=True, message="Flight seat assignments", data=items, meta=meta)
+
+    flight: Flight | None = session.get(Flight, flight_id)
+    if not flight:
+        raise HTTPException(status_code=404, detail="Flight not found")
+
+    seats = list(session.scalars(select(Seat).where(Seat.flight_id == flight_id)).all())
+    reservations = list(
+        session.scalars(
+            select(Reservation).where(
+                Reservation.flight_id == flight_id,
+                Reservation.reservation_status == "ACTIVE",
+            )
+        ).all()
+    )
+    tickets = list(
+        session.scalars(
+            select(Ticket).where(
+                Ticket.flight_id == flight_id,
+                Ticket.ticket_status.in_(["PAID", "REFUND_PENDING", "REFUNDED"]),
+            )
+        ).all()
+    )
+
+    seat_by_id: dict[UUID, Seat] = {s.id: s for s in seats}
+    passenger_ids = {r.passenger_id for r in reservations} | {t.passenger_id for t in tickets}
+    passengers = list(session.scalars(select(Passenger).where(Passenger.id.in_(list(passenger_ids)))).all()) if passenger_ids else []
+    passenger_by_id: dict[UUID, Passenger] = {p.id: p for p in passengers}
+
+    by_seat: dict[UUID, SeatAssignmentInfo] = {}
+
+    for reservation in reservations:
+        seat = seat_by_id.get(reservation.seat_id)
+        passenger = passenger_by_id.get(reservation.passenger_id)
+        if seat is None:
+            continue
+        by_seat[seat.id] = SeatAssignmentInfo(
+            seatId=seat.id,
+            seatNumber=seat.seat_number,
+            seatState=seat.seat_state,
+            assignmentType="RESERVATION",
+            assignmentStatus=reservation.reservation_status,
+            reservationId=reservation.id,
+            ticketId=None,
+            ticketNumber=None,
+            passengerId=passenger.id if passenger else None,
+            passportNumber=passenger.passport_number if passenger else None,
+            fullName=passenger.full_name if passenger else None,
+            email=passenger.email if passenger else None,
+        )
+
+    for ticket in tickets:
+        seat = seat_by_id.get(ticket.seat_id)
+        passenger = passenger_by_id.get(ticket.passenger_id)
+        if seat is None:
+            continue
+        by_seat[seat.id] = SeatAssignmentInfo(
+            seatId=seat.id,
+            seatNumber=seat.seat_number,
+            seatState=seat.seat_state,
+            assignmentType="TICKET",
+            assignmentStatus=ticket.ticket_status,
+            reservationId=None,
+            ticketId=ticket.id,
+            ticketNumber=ticket.ticket_number,
+            passengerId=passenger.id if passenger else None,
+            passportNumber=passenger.passport_number if passenger else None,
+            fullName=passenger.full_name if passenger else None,
+            email=passenger.email if passenger else None,
+        )
+
+    items = sorted(list(by_seat.values()), key=lambda i: i.seat_number)
+    meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+    return ResponseEnvelope(success=True, message="Flight seat assignments", data=items, meta=meta)
+
+
 @router.post(
     "/tickets/purchase",
     response_model=ResponseEnvelope[TicketInfo],
@@ -1756,34 +1857,212 @@ def get_dashboard_summary(
 
 
 @router.get(
+    "/dashboard/status-breakdown",
+    response_model=ResponseEnvelope[List[FlightStatusBreakdownItem]],
+)
+def get_dashboard_status_breakdown(
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[List[FlightStatusBreakdownItem]]:
+    """Distribucion global de estados de vuelo (sobre todo el dataset)."""
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoDashboardService()
+        rows = service.get_status_breakdown()
+        items = [FlightStatusBreakdownItem(**r) for r in rows]
+        return ResponseEnvelope(success=True, message="Dashboard status breakdown", data=items)
+
+    from ..backend_data.models import Flight as _Flight
+
+    rows = session.execute(
+        select(_Flight.status, func.count(_Flight.id)).group_by(_Flight.status).order_by(func.count(_Flight.id).desc())
+    ).all()
+    items = [
+        FlightStatusBreakdownItem(status=str(status or "UNKNOWN"), total=int(total or 0))
+        for status, total in rows
+    ]
+    return ResponseEnvelope(success=True, message="Dashboard status breakdown", data=items)
+
+
+@router.get(
+    "/dashboard/tickets",
+    response_model=ResponseEnvelope[List[DashboardTicketItem]],
+)
+def get_dashboard_tickets(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, alias="pageSize", ge=1, le=200),
+    status: str | None = Query(default=None),
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[List[DashboardTicketItem]]:
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoDashboardService()
+        rows, total = service.get_tickets_page(page=page, page_size=page_size, status=status)
+        items = [DashboardTicketItem(**row) for row in rows]
+        meta = ResponseMeta(total=total, page=page, pageSize=page_size)
+        return ResponseEnvelope(success=True, message="Dashboard tickets", data=items, meta=meta)
+
+    ticket_query = select(Ticket).order_by(Ticket.issued_at_utc_ms.desc().nullslast(), Ticket.id.desc())
+    count_query = select(func.count(Ticket.id))
+
+    if status:
+        ticket_query = ticket_query.where(Ticket.ticket_status == status)
+        count_query = count_query.where(Ticket.ticket_status == status)
+
+    total = session.scalar(count_query) or 0
+    offset = (page - 1) * page_size
+    tickets = list(session.scalars(ticket_query.offset(offset).limit(page_size)).all())
+
+    passenger_ids = [t.passenger_id for t in tickets]
+    flight_ids = [t.flight_id for t in tickets if t.flight_id is not None]
+    seat_ids = [t.seat_id for t in tickets if t.seat_id is not None]
+
+    passengers = list(session.scalars(select(Passenger).where(Passenger.id.in_(passenger_ids))).all()) if passenger_ids else []
+    flights = list(session.scalars(select(Flight).where(Flight.id.in_(flight_ids))).all()) if flight_ids else []
+    seats = list(session.scalars(select(Seat).where(Seat.id.in_(seat_ids))).all()) if seat_ids else []
+
+    passenger_by_id = {p.id: p for p in passengers}
+    flight_by_id = {f.id: f for f in flights}
+    seat_by_id = {s.id: s for s in seats}
+
+    items: list[DashboardTicketItem] = []
+    for ticket in tickets:
+        passenger = passenger_by_id.get(ticket.passenger_id)
+        flight = flight_by_id.get(ticket.flight_id) if ticket.flight_id else None
+        seat = seat_by_id.get(ticket.seat_id) if ticket.seat_id else None
+
+        items.append(
+            DashboardTicketItem(
+                ticketId=ticket.id,
+                ticketNumber=ticket.ticket_number,
+                ticketStatus=ticket.ticket_status,
+                issuedAtUtcMs=ticket.issued_at_utc_ms,
+                pricePaid=ticket.price_paid,
+                flightId=ticket.flight_id,
+                flightCode=flight.flight_code if flight else None,
+                seatNumber=seat.seat_number if seat else None,
+                seatClass=seat.seat_class if seat else None,
+                passengerId=ticket.passenger_id,
+                passportNumber=passenger.passport_number if passenger else None,
+                fullName=passenger.full_name if passenger else None,
+            )
+        )
+
+    meta = ResponseMeta(total=total, page=page, pageSize=page_size)
+    return ResponseEnvelope(success=True, message="Dashboard tickets", data=items, meta=meta)
+
+
+@router.get(
+    "/dashboard/matrix-routes",
+    response_model=ResponseEnvelope[List[MatrixRouteItem]],
+)
+def get_dashboard_matrix_routes(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=40, alias="pageSize", ge=1, le=500),
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[List[MatrixRouteItem]]:
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoDashboardService()
+        rows, total = service.get_matrix_routes_page(page=page, page_size=page_size)
+        items = [MatrixRouteItem(**row) for row in rows]
+        meta = ResponseMeta(total=total, page=page, pageSize=page_size)
+        return ResponseEnvelope(success=True, message="Dashboard matrix routes", data=items, meta=meta)
+
+    total = session.scalar(select(func.count(RouteEdge.id))) or 0
+    offset = (page - 1) * page_size
+    edges = list(
+        session.scalars(
+            select(RouteEdge)
+            .order_by(RouteEdge.origin_airport_code.asc(), RouteEdge.destination_airport_code.asc())
+            .offset(offset)
+            .limit(page_size)
+        ).all()
+    )
+
+    items = [
+        MatrixRouteItem(
+            originAirportCode=edge.origin_airport_code,
+            destinationAirportCode=edge.destination_airport_code,
+            economyBaseCost=edge.economy_base_cost,
+            firstClassBaseCost=edge.first_class_base_cost,
+            durationMinutes=edge.duration_minutes,
+        )
+        for edge in edges
+    ]
+
+    meta = ResponseMeta(total=total, page=page, pageSize=page_size)
+    return ResponseEnvelope(success=True, message="Dashboard matrix routes", data=items, meta=meta)
+
+
+@router.get(
+    "/dashboard/inputs-overview",
+    response_model=ResponseEnvelope[InputsOverviewInfo],
+)
+def get_dashboard_inputs_overview(
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[InputsOverviewInfo]:
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoDashboardService()
+        info = InputsOverviewInfo(**service.get_inputs_overview())
+        return ResponseEnvelope(success=True, message="Dashboard inputs overview", data=info)
+
+    info = InputsOverviewInfo(
+        totalFlights=session.scalar(select(func.count(Flight.id))) or 0,
+        totalSeats=session.scalar(select(func.count(Seat.id))) or 0,
+        totalPassengers=session.scalar(select(func.count(Passenger.id))) or 0,
+        totalReservations=session.scalar(select(func.count(Reservation.id))) or 0,
+        totalTickets=session.scalar(select(func.count(Ticket.id))) or 0,
+        totalRouteEdges=session.scalar(select(func.count(RouteEdge.id))) or 0,
+        totalEconomyMatrixPairs=session.scalar(select(func.count(RouteEdge.id))) or 0,
+        totalFirstClassMatrixPairs=session.scalar(select(func.count(RouteEdge.id))) or 0,
+        totalTimeMatrixPairs=session.scalar(select(func.count(RouteEdge.id))) or 0,
+    )
+    return ResponseEnvelope(success=True, message="Dashboard inputs overview", data=info)
+
+
+@router.get(
     "/dashboard/flights",
     response_model=ResponseEnvelope[List[FlightDashboardInfo]],
 )
 def get_dashboard_flights(
-    limit: int = Query(default=50, ge=1, le=200),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, alias="pageSize", ge=1, le=200),
+    limit: int | None = Query(default=None, ge=1, le=200),
     only_with_seats: bool = Query(default=True, alias="onlyWithSeats"),
     session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[List[FlightDashboardInfo]]:
     """Lista de vuelos con contadores de asientos."""
 
     cfg = get_config()
+    effective_page_size = limit if limit is not None else page_size
+    offset = (page - 1) * effective_page_size
 
     if cfg.node_id == "NODE_3":
         service = MongoDashboardService()
-        flights = service.get_flights(limit=limit)
-        if only_with_seats:
-            flights = [f for f in flights if (f["economySeatsTotal"] + f["firstClassSeatsTotal"]) > 0]
+        flights, total = service.get_flights_page(
+            page=page,
+            page_size=effective_page_size,
+            only_with_seats=only_with_seats,
+        )
 
         items = [FlightDashboardInfo(**f) for f in flights]
-        meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+        meta = ResponseMeta(total=total, page=page, pageSize=effective_page_size)
         return ResponseEnvelope(success=True, message="Dashboard flights", data=items, meta=meta)
 
     from ..backend_data.models import Flight as _Flight
 
     stmt = select(_Flight).order_by(_Flight.scheduled_departure_utc_ms.asc())
+    total_stmt = select(func.count(_Flight.id))
     if only_with_seats:
         stmt = stmt.where(_Flight.economy_seats_total.isnot(None))
-    stmt = stmt.limit(limit)
+        total_stmt = total_stmt.where(_Flight.economy_seats_total.isnot(None))
+    total = session.scalar(total_stmt) or 0
+    stmt = stmt.offset(offset).limit(effective_page_size)
 
     flights = list(session.scalars(stmt).all())
     items = [
@@ -1794,6 +2073,7 @@ def get_dashboard_flights(
             destinationAirportCode=f.destination_airport_code,
             scheduledDepartureUtcMs=f.scheduled_departure_utc_ms,
             status=f.status,
+            aircraftFleetId=f.aircraft_fleet_id,
             economySeatsTotal=f.economy_seats_total,
             firstClassSeatsTotal=f.first_class_seats_total,
             economySeatsAvailable=f.economy_seats_available,
@@ -1805,9 +2085,161 @@ def get_dashboard_flights(
         )
         for f in flights
     ]
-    meta = ResponseMeta(total=len(items), page=None, pageSize=None)
+    meta = ResponseMeta(total=total, page=page, pageSize=effective_page_size)
     return ResponseEnvelope(success=True, message="Dashboard flights", data=items, meta=meta)
 #heriberto vargas
+
+
+@router.get(
+    "/dashboard/entry-city",
+    response_model=ResponseEnvelope[List[EntryCityAnalyticsItem]],
+)
+def get_dashboard_entry_city_analytics(
+    limit: int = Query(default=10, ge=1, le=50),
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[List[EntryCityAnalyticsItem]]:
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoDashboardService()
+        rows = service.get_entry_city_analytics(limit=limit)
+        items = [EntryCityAnalyticsItem(**row) for row in rows]
+        return ResponseEnvelope(success=True, message="Dashboard entry-city analytics", data=items)
+
+    from ..backend_data.models import DistributedEvent as _DistributedEvent
+
+    entry_city_expr = func.coalesce(
+        func.jsonb_extract_path_text(_DistributedEvent.payload_json, "entryCity"),
+        func.jsonb_extract_path_text(_DistributedEvent.payload_json, "entry_city"),
+    )
+
+    rows = session.execute(
+        select(
+            entry_city_expr.label("entry_city"),
+            func.count(_DistributedEvent.id).label("total_ops"),
+        )
+        .where(_DistributedEvent.payload_json.isnot(None))
+        .group_by(entry_city_expr)
+        .order_by(func.count(_DistributedEvent.id).desc())
+    ).all()
+
+    filtered = [
+        EntryCityAnalyticsItem(entryCity=str(entry_city), totalOperations=int(total_ops))
+        for entry_city, total_ops in rows
+        if entry_city and str(entry_city).strip() and str(entry_city).upper() != "UNKNOWN"
+    ][:limit]
+
+    return ResponseEnvelope(success=True, message="Dashboard entry-city analytics", data=filtered)
+
+
+@router.get(
+    "/dashboard/sync-metrics",
+    response_model=ResponseEnvelope[SyncMetricsInfo],
+)
+def get_dashboard_sync_metrics(
+    session: Session | None = Depends(get_optional_db_session),
+) -> ResponseEnvelope[SyncMetricsInfo]:
+    cfg = get_config()
+
+    if cfg.node_id == "NODE_3":
+        service = MongoDashboardService()
+        data = service.get_sync_metrics()
+        info = SyncMetricsInfo(**data)
+        return ResponseEnvelope(success=True, message="Dashboard sync metrics", data=info)
+
+    from ..backend_data.models import DistributedEvent as _DistributedEvent
+    from ..backend_data.models import SyncReplicaLog as _SyncReplicaLog
+
+    total_events = session.scalar(select(func.count(_DistributedEvent.id))) or 0
+    conflict_events = session.scalar(
+        select(func.count(_DistributedEvent.id)).where(_DistributedEvent.conflict_flag.is_(True))
+    ) or 0
+    pending_replica_logs = session.scalar(
+        select(func.count(_SyncReplicaLog.id)).where(
+            _SyncReplicaLog.replication_status.in_(["PENDING", "RETRYING"])
+        )
+    ) or 0
+    failed_replica_logs = session.scalar(
+        select(func.count(_SyncReplicaLog.id)).where(_SyncReplicaLog.replication_status == "FAILED")
+    ) or 0
+
+    info = SyncMetricsInfo(
+        totalEvents=total_events,
+        conflictEvents=conflict_events,
+        pendingReplicaLogs=pending_replica_logs,
+        failedReplicaLogs=failed_replica_logs,
+    )
+    return ResponseEnvelope(success=True, message="Dashboard sync metrics", data=info)
+
+
+@router.get(
+    "/dashboard/node-health",
+    response_model=ResponseEnvelope[List[NodeDatabaseStatusInfo]],
+)
+def get_dashboard_node_health() -> ResponseEnvelope[List[NodeDatabaseStatusInfo]]:
+    cfg = get_config()
+    statuses: list[NodeDatabaseStatusInfo] = []
+
+    postgres_nodes = [
+        ("NODE_1", cfg.postgres_url_node_1),
+        ("NODE_2", cfg.postgres_url_node_2),
+    ]
+    for node_id, postgres_url in postgres_nodes:
+        if not postgres_url:
+            statuses.append(
+                NodeDatabaseStatusInfo(
+                    nodeId=node_id,
+                    dbEngine="postgresql",
+                    healthy=False,
+                    detail="URL no configurada",
+                )
+            )
+            continue
+        try:
+            engine = create_engine(postgres_url, pool_pre_ping=True)
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            statuses.append(
+                NodeDatabaseStatusInfo(
+                    nodeId=node_id,
+                    dbEngine="postgresql",
+                    healthy=True,
+                    detail="OK",
+                )
+            )
+        except Exception as exc:
+            statuses.append(
+                NodeDatabaseStatusInfo(
+                    nodeId=node_id,
+                    dbEngine="postgresql",
+                    healthy=False,
+                    detail=str(exc),
+                )
+            )
+
+    try:
+        from ..backend_data.database import mongo_client
+
+        mongo_client().admin.command("ping")
+        statuses.append(
+            NodeDatabaseStatusInfo(
+                nodeId="NODE_3",
+                dbEngine="mongodb",
+                healthy=True,
+                detail="OK",
+            )
+        )
+    except Exception as exc:
+        statuses.append(
+            NodeDatabaseStatusInfo(
+                nodeId="NODE_3",
+                dbEngine="mongodb",
+                healthy=False,
+                detail=str(exc),
+            )
+        )
+
+    return ResponseEnvelope(success=True, message="Dashboard node health", data=statuses)
 
 # ---------------------------------------------------------------------------
 # Ticket receipt (comprobante)

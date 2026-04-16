@@ -27,8 +27,8 @@ SYNTHETIC_ROUTE_ECONOMY_COST: int = 500
 SYNTHETIC_ROUTE_FIRST_CLASS_COST: int = 1500
 SYNTHETIC_ROUTE_DURATION_MINUTES: int = 180
 
-# Con ~60k vuelos, generar todos los asientos saturaría la BD; limitar vuelos con cabina inicial
-SEAT_SEED_MAX_FLIGHTS: int | None = 800
+# None = seed en todos los vuelos del dataset (incluyendo 60k).
+SEAT_SEED_MAX_FLIGHTS: int | None = None
 
 # El CSV de práctica usa `aircraft_id` como identificador de flota, no como matrícula física encadenable.
 # Si es False, no se rellena `aircraft_registration` al cargar ese formato (evita miles de falsos positivos en cadena de rutas).

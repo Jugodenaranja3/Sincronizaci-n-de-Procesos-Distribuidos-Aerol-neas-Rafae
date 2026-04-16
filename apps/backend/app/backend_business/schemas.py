@@ -201,6 +201,7 @@ class FlightDashboardInfo(BaseModel):
     destination_airport_code: str = Field(alias="destinationAirportCode")
     scheduled_departure_utc_ms: int = Field(alias="scheduledDepartureUtcMs")
     status: str
+    aircraft_fleet_id: Optional[str] = Field(default=None, alias="aircraftFleetId")
     economy_seats_total: Optional[int] = Field(default=None, alias="economySeatsTotal")
     first_class_seats_total: Optional[int] = Field(default=None, alias="firstClassSeatsTotal")
     economy_seats_available: Optional[int] = Field(default=None, alias="economySeatsAvailable")
@@ -209,6 +210,104 @@ class FlightDashboardInfo(BaseModel):
     first_class_seats_sold: Optional[int] = Field(default=None, alias="firstClassSeatsSold")
     economy_seats_reserved: Optional[int] = Field(default=None, alias="economySeatsReserved")
     first_class_seats_reserved: Optional[int] = Field(default=None, alias="firstClassSeatsReserved")
+
+    class Config:
+        populate_by_name = True
+
+
+class EntryCityAnalyticsItem(BaseModel):
+    entry_city: str = Field(alias="entryCity")
+    total_operations: int = Field(alias="totalOperations")
+
+    class Config:
+        populate_by_name = True
+
+
+class SyncMetricsInfo(BaseModel):
+    total_events: int = Field(alias="totalEvents")
+    conflict_events: int = Field(alias="conflictEvents")
+    pending_replica_logs: int = Field(alias="pendingReplicaLogs")
+    failed_replica_logs: int = Field(alias="failedReplicaLogs")
+
+    class Config:
+        populate_by_name = True
+
+
+class NodeDatabaseStatusInfo(BaseModel):
+    node_id: str = Field(alias="nodeId")
+    db_engine: str = Field(alias="dbEngine")
+    healthy: bool
+    detail: str
+
+    class Config:
+        populate_by_name = True
+
+
+class FlightStatusBreakdownItem(BaseModel):
+    status: str
+    total: int
+
+    class Config:
+        populate_by_name = True
+
+
+class SeatAssignmentInfo(BaseModel):
+    seat_id: UUID = Field(alias="seatId")
+    seat_number: str = Field(alias="seatNumber")
+    seat_state: str = Field(alias="seatState")
+    assignment_type: str = Field(alias="assignmentType")
+    assignment_status: str = Field(alias="assignmentStatus")
+    reservation_id: Optional[UUID] = Field(default=None, alias="reservationId")
+    ticket_id: Optional[UUID] = Field(default=None, alias="ticketId")
+    ticket_number: Optional[str] = Field(default=None, alias="ticketNumber")
+    passenger_id: Optional[UUID] = Field(default=None, alias="passengerId")
+    passport_number: Optional[str] = Field(default=None, alias="passportNumber")
+    full_name: Optional[str] = Field(default=None, alias="fullName")
+    email: Optional[str] = None
+
+    class Config:
+        populate_by_name = True
+
+
+class DashboardTicketItem(BaseModel):
+    ticket_id: UUID = Field(alias="ticketId")
+    ticket_number: str = Field(alias="ticketNumber")
+    ticket_status: str = Field(alias="ticketStatus")
+    issued_at_utc_ms: Optional[int] = Field(default=None, alias="issuedAtUtcMs")
+    price_paid: int = Field(alias="pricePaid")
+    flight_id: Optional[UUID] = Field(default=None, alias="flightId")
+    flight_code: Optional[str] = Field(default=None, alias="flightCode")
+    seat_number: Optional[str] = Field(default=None, alias="seatNumber")
+    seat_class: Optional[str] = Field(default=None, alias="seatClass")
+    passenger_id: UUID = Field(alias="passengerId")
+    passport_number: Optional[str] = Field(default=None, alias="passportNumber")
+    full_name: Optional[str] = Field(default=None, alias="fullName")
+
+    class Config:
+        populate_by_name = True
+
+
+class MatrixRouteItem(BaseModel):
+    origin_airport_code: str = Field(alias="originAirportCode")
+    destination_airport_code: str = Field(alias="destinationAirportCode")
+    economy_base_cost: int = Field(alias="economyBaseCost")
+    first_class_base_cost: int = Field(alias="firstClassBaseCost")
+    duration_minutes: Optional[int] = Field(default=None, alias="durationMinutes")
+
+    class Config:
+        populate_by_name = True
+
+
+class InputsOverviewInfo(BaseModel):
+    total_flights: int = Field(alias="totalFlights")
+    total_seats: int = Field(alias="totalSeats")
+    total_passengers: int = Field(alias="totalPassengers")
+    total_reservations: int = Field(alias="totalReservations")
+    total_tickets: int = Field(alias="totalTickets")
+    total_route_edges: int = Field(alias="totalRouteEdges")
+    total_economy_matrix_pairs: int = Field(alias="totalEconomyMatrixPairs")
+    total_first_class_matrix_pairs: int = Field(alias="totalFirstClassMatrixPairs")
+    total_time_matrix_pairs: int = Field(alias="totalTimeMatrixPairs")
 
     class Config:
         populate_by_name = True

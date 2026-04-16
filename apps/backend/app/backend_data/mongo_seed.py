@@ -42,6 +42,7 @@ from config.app_settings import (
     DEFAULT_SEATS_PER_ROW,
     INITIAL_SOLD_PERCENTAGE,
     INITIAL_RESERVED_PERCENTAGE,
+    SEAT_SEED_MAX_FLIGHTS,
 )
 from .database import get_mongo_db
 from .time_utils import parse_iso_to_utc_ms, utc_now_ms
@@ -251,11 +252,34 @@ def _matrix_pairs(path: Path) -> list[dict]:
     return out
 
 
+def _read_passengers_docs(path: Path) -> list[dict]:
+    docs: list[dict] = []
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            r = _norm_row(row)
+            passport = r.get("passport_number", "").strip()
+            full_name = r.get("full_name", "").strip()
+            if not passport or not full_name:
+                continue
+            email = r.get("email", "").strip() or None
+            docs.append(
+                {
+                    "_id": str(uuid.uuid4()),
+                    "passportNumber": passport,
+                    "fullName": full_name,
+                    "email": email,
+                }
+            )
+    return docs
+
+
 
 def seed_mongo_seats_for_flights(
     *,
     max_flights: int | None,
     seed: int = 42,
+    collection_is_empty: bool = False,
 ) -> int:
     """
     Seed seat documents in MongoDB for the first N flights ordered by
@@ -279,13 +303,16 @@ def seed_mongo_seats_for_flights(
 
     flights = list(cursor)
     total_inserted = 0
+    bulk_docs: list[dict] = []
+    insert_chunk_size = 30000
 
     for flight in flights:
         flight_id = flight["_id"]
 
-        existing = db[COLL_SEATS].find_one({"flightId": flight_id})
-        if existing is not None:
-            continue
+        if not collection_is_empty:
+            existing = db[COLL_SEATS].find_one({"flightId": flight_id})
+            if existing is not None:
+                continue
 
         econ_rows = DEFAULT_ECONOMY_ROWS
         first_rows = DEFAULT_FIRST_CLASS_ROWS
@@ -337,8 +364,14 @@ def seed_mongo_seats_for_flights(
                 seat["seatState"] = "RESERVED"
 
         if seats:
-            db[COLL_SEATS].insert_many(seats)
+            bulk_docs.extend(seats)
             total_inserted += len(seats)
+            if len(bulk_docs) >= insert_chunk_size:
+                db[COLL_SEATS].insert_many(bulk_docs, ordered=False)
+                bulk_docs.clear()
+
+    if bulk_docs:
+        db[COLL_SEATS].insert_many(bulk_docs, ordered=False)
 
     return total_inserted
 
@@ -351,6 +384,7 @@ def seed_mongo_seats_for_flights(
 def seed_mongo_from_inputs(
     flights_path: Path,
     matrix_input_dir: Path | None = None,
+    passengers_path: Path | None = None,
     *,
     wipe: bool = True,
 ) -> dict[str, int]:
@@ -360,8 +394,11 @@ def seed_mongo_from_inputs(
     When wipe=True: drops all data collections before loading.
     Always calls setup_mongo_collections() to ensure indexes exist.
 
-    Does NOT load seats, passengers, reservations, or tickets —
-    those are populated by separate seed flows when explicitly requested.
+    Loads:
+    - flights
+    - cost/time matrices
+    - seats (according to SEAT_SEED_MAX_FLIGHTS)
+    - passengers when passengers_path is provided and exists
     """
     db = get_mongo_db()
     counts: dict[str, int] = {}
@@ -399,9 +436,21 @@ def seed_mongo_from_inputs(
                 counts[coll] = len(pairs)
                 matrices_loaded += len(pairs)
 
-    # Load seats for the first N flights (same configurable idea as PostgreSQL)
-    seats_loaded = seed_mongo_seats_for_flights(max_flights=2000)
+    # Load seats using the same seat-limit policy as PostgreSQL.
+    seats_loaded = seed_mongo_seats_for_flights(
+        max_flights=SEAT_SEED_MAX_FLIGHTS,
+        collection_is_empty=wipe,
+    )
     counts[COLL_SEATS] = seats_loaded
+
+    # Load passengers if provided
+    if passengers_path is not None and passengers_path.exists():
+        p_docs = _read_passengers_docs(passengers_path)
+        if p_docs:
+            db[COLL_PASSENGERS].insert_many(p_docs, ordered=False)
+        counts[COLL_PASSENGERS] = len(p_docs)
+    else:
+        counts[COLL_PASSENGERS] = 0
 
     counts["matrices_total"] = matrices_loaded
     counts["seededAtUtcMs"] = utc_now_ms()

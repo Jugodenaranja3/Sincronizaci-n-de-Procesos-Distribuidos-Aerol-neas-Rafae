@@ -3,8 +3,9 @@
 ## Estrategia de seed completa
 
 ```
-load_all.py          ← carga vuelos + aristas de ruta + asientos en los 3 nodos
-load_passengers.py   ← carga pasajeros en NODE_1 y NODE_2 (ejecutar después de load_all.py)
+load_all.py          ← carga completa en 1 sola corrida: vuelos + aristas + asientos + pasajeros en los 3 nodos
+run_fast_load.ps1    ← helper PowerShell: valida input, detecta pg_dump/pg_restore y ejecuta load_all optimizado
+load_passengers.py   ← opcional: recargar solo pasajeros en NODE_1 y NODE_2
 reload_route_edges.py ← recarga solo las route_edges sin tocar vuelos ni asientos
 ```
 
@@ -14,8 +15,8 @@ reload_route_edges.py ← recarga solo las route_edges sin tocar vuelos ni asien
 |------|--------|---------|
 | ~60 000 vuelos | `load_all.py` | siempre carga todos |
 | `route_edges` (aristas de ruta) | `load_all.py` o `reload_route_edges.py` | generadas desde `data/input/cost_matrix_*.csv` |
-| Asientos iniciales | `load_all.py` via `seed_seats_all_flights` | `SEAT_SEED_MAX_FLIGHTS` en `config/app_settings.py` limita a los primeros N vuelos por fecha de salida (actualmente 800) |
-| Pasajeros | `load_passengers.py` | requiere `data/input/passengers.csv` (ver formato abajo) |
+| Asientos iniciales | `load_all.py` via `seed_seats_all_flights` | `SEAT_SEED_MAX_FLIGHTS` en `config/app_settings.py` (por defecto `None` = todos los vuelos) |
+| Pasajeros | `load_all.py` | requiere `data/input/passengers.csv` (o `--allow-missing-passengers`) |
 
 ### Porcentajes de estado inicial de asientos
 
@@ -28,9 +29,11 @@ INITIAL_RESERVED_PERCENTAGE = 3    # ~3 % empezarán RESERVED; el resto será AV
 
 ### Subconjunto de vuelos con asientos
 
-`SEAT_SEED_MAX_FLIGHTS = 800` significa que solo los primeros 800 vuelos (por
-`scheduled_departure_utc_ms` ascendente) reciben asientos al cargar.  Los vuelos
-restantes (~59 200) existen en la tabla `flights` pero sin filas en `seats`.
+Con el valor actual (`SEAT_SEED_MAX_FLIGHTS = None`) todos los vuelos reciben
+asientos durante `load_all.py`.
+
+Si necesitas modo liviano, define un entero (por ejemplo `800`) para sembrar
+solo los primeros N vuelos por `scheduled_departure_utc_ms` ascendente.
 
 Para aumentar o quitar el límite: editar `SEAT_SEED_MAX_FLIGHTS` en
 `config/app_settings.py` y volver a ejecutar `load_all.py`.
@@ -41,7 +44,7 @@ Para aumentar o quitar el límite: editar `SEAT_SEED_MAX_FLIGHTS` en
 
 | Script | Descripción |
 |--------|----------------|
-| `load_all.py` | Punto de entrada recomendado. Recrea el esquema en `arp_node1` y `arp_node2`, importa los ~60k vuelos, genera `route_edges`, normaliza estados, ejecuta validaciones, crea asientos (hasta `SEAT_SEED_MAX_FLIGHTS`) y replica en MongoDB (`arp_node3`). |
+| `load_all.py` | Punto de entrada recomendado. Valida archivos de `data/input`, carga `NODE_1` con bulk (incluye pasajeros), intenta clonar `NODE_1 -> NODE_2` con `pg_dump/pg_restore` (modo rapido) y hace fallback automatico a carga directa si no hay CLI. Luego carga MongoDB (`arp_node3`) con bulk (incluye pasajeros). |
 | `load_passengers.py` | Carga `data/input/passengers.csv` en NODE_1 y NODE_2. Idempotente. Requiere que `load_all.py` ya haya creado el esquema. |
 | `load_postgres.py` | Versión focalizada para **un solo nodo Postgres** (herramienta auxiliar / debugging). |
 | `load_mongo.py` | Versión focalizada solo a MongoDB (nodo 3). |
@@ -51,17 +54,64 @@ Para aumentar o quitar el límite: editar `SEAT_SEED_MAX_FLIGHTS` en
 
 ```bash
 # 1. Carga base completa
-python scripts/data_load/load_all.py
-
-# 2. Cuando el dataset de pasajeros esté disponible en data/input/passengers.csv
-python scripts/data_load/load_passengers.py
+python scripts/data_load/load_all.py --skip-validations
 ```
+
+En PowerShell (recomendado en Windows):
+
+```powershell
+.\scripts\data_load\run_fast_load.ps1
+```
+
+Si ya estás dentro de `scripts/data_load/`, también puedes ejecutar:
+
+```bash
+python load_all.py
+```
+
+No existe `apps/backend/load_all.py`; el script oficial está en `scripts/data_load/load_all.py`.
+
+## Opciones de aceleración (`load_all.py`)
+
+```bash
+# Forzar modo clasico (sin clonado rapido)
+python scripts/data_load/load_all.py --no-clone-node2-from-node1
+
+# Omitir validaciones operativas durante la carga inicial
+python scripts/data_load/load_all.py --skip-validations
+
+# Permitir continuar aun si falta passengers.csv
+python scripts/data_load/load_all.py --allow-missing-passengers
+```
+
+## Helper PowerShell (`run_fast_load.ps1`)
+
+```powershell
+# Ejecutar carga optimizada (sin validaciones)
+.\scripts\data_load\run_fast_load.ps1
+
+# Solo validar prerequisitos (sin ejecutar carga)
+.\scripts\data_load\run_fast_load.ps1 -DryRun
+
+# Guardar PATH de PostgreSQL bin en usuario (si se detecta automáticamente)
+.\scripts\data_load\run_fast_load.ps1 -PersistPgPathUser
+
+# Ejecutar validaciones operativas también
+.\scripts\data_load\run_fast_load.ps1 -RunValidations
+```
+
+Notas:
+- El clonado rapido requiere `pg_dump` y `pg_restore` en `PATH`.
+- Si no estan disponibles, el script cae automaticamente al modo normal.
+- En Windows, normalmente están en:
+	`C:\\Program Files\\PostgreSQL\\<version>\\bin`
+- Por defecto `load_all.py` falla temprano si faltan matrices o passengers.csv.
 
 ## Efectos esperados tras `load_all.py`
 
-- `arp_node1` (Postgres puerto 5432): tabla `flights` con **60000** filas; `seats` con filas para los primeros 800 vuelos (≈ 48 000 asientos).
+- `arp_node1` (Postgres puerto 5432): tabla `flights` con **60000** filas; `seats` con filas para todos los vuelos (si `SEAT_SEED_MAX_FLIGHTS=None`).
 - `arp_node2` (Postgres puerto 5433): copia lógica idéntica a `arp_node1`.
-- `arp_node3` (MongoDB): colección `flights` con los mismos 60000 vuelos y colecciones de matrices.
+- `arp_node3` (MongoDB): colección `flights` con los mismos 60000 vuelos y `seats` para el mismo subconjunto configurado en `SEAT_SEED_MAX_FLIGHTS`.
 
 ## Formato de `passengers.csv`
 

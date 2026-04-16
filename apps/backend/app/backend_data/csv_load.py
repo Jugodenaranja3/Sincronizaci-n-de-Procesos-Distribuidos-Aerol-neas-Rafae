@@ -71,6 +71,37 @@ def ensure_airport(session: Session, code: str) -> None:
     )
 
 
+def ensure_airports_bulk(session: Session, codes: set[str]) -> None:
+    clean_codes = {c.strip() for c in codes if c and c.strip()}
+    if not clean_codes:
+        return
+
+    existing_codes = {
+        row[0]
+        for row in session.execute(
+            select(Airport.code).where(Airport.code.in_(clean_codes))
+        ).all()
+    }
+    missing_codes = clean_codes - existing_codes
+    if not missing_codes:
+        return
+
+    session.bulk_insert_mappings(
+        Airport,
+        [
+            {
+                "id": uuid4(),
+                "code": code,
+                "city_name": "*",
+                "country_code": "ZZ",
+                "utc_offset_minutes": 0,
+                "is_active": True,
+            }
+            for code in sorted(missing_codes)
+        ],
+    )
+
+
 def fill_route_edges_from_matrices(session: Session, matrix_input_dir: Path | None) -> int:
     """
     Genera RouteEdge exclusivamente desde las matrices de coste y tiempo.
@@ -141,7 +172,8 @@ def _load_flights_practica(session: Session, flights_path: Path, *, replace: boo
         _clear_flight_dependents(session)
 
     count = 0
-    batch: list[Flight] = []
+    batch: list[dict] = []
+    airports: set[str] = set()
     with flights_path.open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         for idx, row in enumerate(reader, start=1):
@@ -158,28 +190,28 @@ def _load_flights_practica(session: Session, flights_path: Path, *, replace: boo
             reg = (f"AID-{aid}" if aid else None) if PRACTICA_MAP_AIRCRAFT_ID_TO_REGISTRATION else None
             fleet_id = aid or None
             code = f"ARP{idx:07d}"
-            ensure_airport(session, origin)
-            ensure_airport(session, dest)
+            airports.add(origin)
+            airports.add(dest)
             batch.append(
-                Flight(
-                    id=uuid4(),
-                    flight_code=code,
-                    scheduled_departure_utc_ms=dep_ms,
-                    origin_airport_code=origin,
-                    destination_airport_code=dest,
-                    status=status,
-                    aircraft_registration=reg,
-                    aircraft_fleet_id=fleet_id,
-                )
+                {
+                    "id": uuid4(),
+                    "flight_code": code,
+                    "scheduled_departure_utc_ms": dep_ms,
+                    "origin_airport_code": origin,
+                    "destination_airport_code": dest,
+                    "status": status,
+                    "aircraft_registration": reg,
+                    "aircraft_fleet_id": fleet_id,
+                }
             )
             count += 1
-            if len(batch) >= batch_size:
-                session.add_all(batch)
-                session.flush()
-                batch.clear()
-        if batch:
-            session.add_all(batch)
-            session.flush()
+
+    ensure_airports_bulk(session, airports)
+
+    for i in range(0, len(batch), batch_size):
+        session.bulk_insert_mappings(Flight, batch[i : i + batch_size], render_nulls=True)
+        session.flush()
+
     return count
 
 
@@ -197,7 +229,8 @@ def _load_flights_legacy(session: Session, flights_path: Path, *, replace: bool,
         _clear_flight_dependents(session)
 
     count = 0
-    batch: list[Flight] = []
+    batch: list[dict] = []
+    airports: set[str] = set()
     with flights_path.open(newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -207,31 +240,31 @@ def _load_flights_legacy(session: Session, flights_path: Path, *, replace: bool,
             dest = (r.get("destinationAirportCode") or r.get("destination") or "").strip()
             if not code or not origin or not dest:
                 continue
-            ensure_airport(session, origin)
-            ensure_airport(session, dest)
+            airports.add(origin)
+            airports.add(dest)
             dep_ms = _flight_dep_utc_ms(r)
             status = (r.get("status") or "SCHEDULED").strip()
             reg = r.get("aircraftRegistration") or r.get("aircraft_registration") or ""
             reg = reg.strip() or None
             batch.append(
-                Flight(
-                    id=uuid4(),
-                    flight_code=code,
-                    scheduled_departure_utc_ms=dep_ms,
-                    origin_airport_code=origin,
-                    destination_airport_code=dest,
-                    status=status,
-                    aircraft_registration=reg,
-                )
+                {
+                    "id": uuid4(),
+                    "flight_code": code,
+                    "scheduled_departure_utc_ms": dep_ms,
+                    "origin_airport_code": origin,
+                    "destination_airport_code": dest,
+                    "status": status,
+                    "aircraft_registration": reg,
+                }
             )
             count += 1
-            if len(batch) >= batch_size:
-                session.add_all(batch)
-                session.flush()
-                batch.clear()
-        if batch:
-            session.add_all(batch)
-            session.flush()
+
+    ensure_airports_bulk(session, airports)
+
+    for i in range(0, len(batch), batch_size):
+        session.bulk_insert_mappings(Flight, batch[i : i + batch_size], render_nulls=True)
+        session.flush()
+
     return count
 
 

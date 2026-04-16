@@ -21,4 +21,7 @@ class MongoFlightPassengerRepository:
         if not passenger_ids:
             return []
         return list(self.db[COLL_PASSENGERS].find({"_id": {"$in": passenger_ids}}))
+
+    def get_passenger_by_id(self, passenger_id: str) -> dict[str, Any] | None:
+        return self.db[COLL_PASSENGERS].find_one({"_id": passenger_id})
 #heriberto vargas
