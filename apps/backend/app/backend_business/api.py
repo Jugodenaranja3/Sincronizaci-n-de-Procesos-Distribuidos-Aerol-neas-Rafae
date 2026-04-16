@@ -118,6 +118,71 @@ def _resolve_fare(session: Session, flight: Flight, seat_class: str) -> int:
     return total
 
 
+def _build_ticket_verifiable_credential(
+    cfg,
+    ticket_id: str,
+    ticket_number: str,
+    passenger_name: str,
+    passenger_email: str,
+    passport_number: str,
+    flight_code: str,
+    origin: str,
+    destination: str,
+    departure_utc_ms: int | None,
+    seat_number: str,
+    price: int,
+    ticket_status: str,
+) -> str:
+    """Create a signed Verifiable Credential JWT payload for wallet QR usage."""
+    import jwt
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    issued_at = int(now.timestamp())
+    expiration = issued_at + 60 * 60 * 24 * 30
+
+    credential_subject = {
+        "id": f"urn:uuid:{ticket_id}",
+        "ticketNumber": ticket_number,
+        "ticketId": ticket_id,
+        "passengerName": passenger_name,
+        "passengerEmail": passenger_email,
+        "passportNumber": passport_number,
+        "flightCode": flight_code,
+        "origin": origin,
+        "destination": destination,
+        "departureUtcMs": departure_utc_ms or issued_at * 1000,
+        "seatNumber": seat_number,
+        "pricePaid": price,
+        "ticketStatus": ticket_status,
+    }
+
+    payload = {
+        "iss": cfg.jwt_issuer,
+        "sub": ticket_number or ticket_id,
+        "aud": "arp-wallet",
+        "iat": issued_at,
+        "exp": expiration,
+        "vc": {
+            "@context": [
+                "https://www.w3.org/2018/credentials/v1",
+                "https://w3id.org/security/v1",
+            ],
+            "type": ["VerifiableCredential", "BoardingPassCredential"],
+            "credentialSubject": credential_subject,
+            "credentialSchema": {
+                "id": "https://aerolineas-arp.local/schemas/boarding-pass-v1",
+                "type": "JsonSchemaValidator2018",
+            },
+        },
+    }
+
+    token = jwt.encode(payload, cfg.jwt_secret, algorithm=cfg.jwt_algorithm)
+    if isinstance(token, bytes):
+        token = token.decode("utf-8")
+    return token
+
+
 def get_db_session() -> Session:
     """Dependencia FastAPI para obtener una sesión SQLAlchemy."""
     factory = get_session_factory()
@@ -2590,6 +2655,8 @@ def generate_ticket_pdf(
 
     passenger_rows = [
         [Paragraph('<b>Pasajero</b>', left_label_style), Paragraph(passenger_name, right_value_style)],
+        [Paragraph('<b>Email</b>', left_label_style), Paragraph(passenger_email, right_value_style)],
+        [Paragraph('<b>Pasaporte</b>', left_label_style), Paragraph(passport_number, right_value_style)],
         [Paragraph('<b>Estado</b>', left_label_style), Paragraph(ticket_status, right_value_style)],
     ]
     passenger_table = Table(passenger_rows, colWidths=[1.8 * inch, 4.5 * inch])
@@ -2611,6 +2678,7 @@ def generate_ticket_pdf(
         [Paragraph('<b>Vuelo</b>', left_label_style), Paragraph(flight_code or 'N/A', right_value_style)],
         [Paragraph('<b>Origen</b>', left_label_style), Paragraph(origin, right_value_style)],
         [Paragraph('<b>Destino</b>', left_label_style), Paragraph(destination, right_value_style)],
+        [Paragraph('<b>Salida</b>', left_label_style), Paragraph(departure_text, right_value_style)],
         [Paragraph('<b>Asiento</b>', left_label_style), Paragraph(seat_number or 'N/A', right_value_style)],
         [Paragraph('<b>Tarifa</b>', left_label_style), Paragraph(f'${price}', right_value_style)],
     ]
@@ -2643,7 +2711,22 @@ def generate_ticket_pdf(
     elements.append(bottom_table)
     elements.append(Spacer(1, 0.26 * inch))
 
-    qr_value = f"ARP-TICKET:{ticket_number}|{ticket_id}"
+    qr_token = _build_ticket_verifiable_credential(
+        cfg=cfg,
+        ticket_id=str(ticket_id),
+        ticket_number=ticket_number,
+        passenger_name=passenger_name,
+        passenger_email=passenger_email,
+        passport_number=passport_number,
+        flight_code=flight_code,
+        origin=origin,
+        destination=destination,
+        departure_utc_ms=scheduled_departure_ms or issued_at_ms,
+        seat_number=seat_number,
+        price=price,
+        ticket_status=ticket_status,
+    )
+    qr_value = qr_token
     qr_code = QrCodeWidget(qr_value)
     qr_code.barWidth = 1.7 * mm
     qr_code.barHeight = 1.7 * mm
@@ -2651,8 +2734,8 @@ def generate_ticket_pdf(
     qr_drawing.add(qr_code)
 
     qr_table = Table([
-        [Paragraph('<b>QR para Wallet</b>', right_value_bold_style), qr_drawing],
-        [Paragraph('Escanea este código para abrir el boleto en tu wallet o sistema de embarque.', small_style), ''],
+        [Paragraph('<b>Verifiable Credential</b>', right_value_bold_style), qr_drawing],
+        [Paragraph('Escanea este código para cargar tu pase como credencial verificable en wallet.', small_style), ''],
     ], colWidths=[4.5 * inch, 1.8 * inch])
     qr_table.setStyle(TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),

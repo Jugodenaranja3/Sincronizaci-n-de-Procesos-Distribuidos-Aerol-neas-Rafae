@@ -26,6 +26,9 @@ class AppConfig(BaseSettings):
     mongodb_db_name: str = Field(default="arp_node3", alias="MONGODB_DB_NAME")
     backend_host: str = Field(default="0.0.0.0", alias="BACKEND_HOST")
     backend_port: int = Field(default=8000, alias="BACKEND_PORT")
+    jwt_secret: str = Field(default="arp_dev_jwt_secret", alias="JWT_SECRET")
+    jwt_algorithm: str = Field(default="HS256", alias="JWT_ALGORITHM")
+    jwt_issuer: str = Field(default="https://aerolineas-arp.local", alias="JWT_ISSUER")
 
     @property
     def postgres_url(self) -> str | None:
