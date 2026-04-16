@@ -11,12 +11,13 @@ export async function fetchDashboardSummary(client) {
 
 export async function fetchDashboardFlights(
   client,
-  { page = 1, pageSize = 50, onlyWithSeats = true } = {}
+  { page = 1, pageSize = 50, onlyWithSeats = true, search = "" } = {}
 ) {
   const params = new URLSearchParams();
   params.set("page", String(page));
   params.set("pageSize", String(pageSize));
   params.set("onlyWithSeats", onlyWithSeats ? "true" : "false");
+  if (search && String(search).trim()) params.set("search", String(search).trim());
 
   return handleResponse(client.get(`/dashboard/flights?${params.toString()}`));
 }

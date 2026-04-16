@@ -104,7 +104,7 @@ export function useSyncMetrics() {
 }
 
 export function useDashboardFlights(initialPageSize = 20, initialOnlyWithSeats = false) {
-  const [params, setParams] = useState({ page: 1, pageSize: initialPageSize, onlyWithSeats: initialOnlyWithSeats });
+  const [params, setParams] = useState({ page: 1, pageSize: initialPageSize, onlyWithSeats: initialOnlyWithSeats, search: "" });
   const [state, setState] = useState({ loading: true, error: null, flights: [], meta: null });
 
   useEffect(() => {
@@ -127,16 +127,18 @@ export function useDashboardFlights(initialPageSize = 20, initialOnlyWithSeats =
     return () => {
       cancelled = true;
     };
-  }, [params.page, params.pageSize, params.onlyWithSeats]);
+  }, [params.page, params.pageSize, params.onlyWithSeats, params.search]);
 
   return {
     ...state,
     page: params.page,
     pageSize: params.pageSize,
     onlyWithSeats: params.onlyWithSeats,
+    search: params.search,
     setPage: (page) => setParams((prev) => ({ ...prev, page })),
     setPageSize: (pageSize) => setParams((prev) => ({ ...prev, pageSize, page: 1 })),
     setOnlyWithSeats: (onlyWithSeats) => setParams((prev) => ({ ...prev, onlyWithSeats, page: 1 })),
+    setSearch: (search) => setParams((prev) => ({ ...prev, search, page: 1 })),
   };
 }
 
