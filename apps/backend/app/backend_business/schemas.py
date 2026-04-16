@@ -37,6 +37,8 @@ class FlightSummary(BaseModel):
     status: str
     economy_price: Optional[float] = Field(default=None, alias="economyPrice")
     first_class_price: Optional[float] = Field(default=None, alias="firstClassPrice")
+    is_direct: bool = Field(alias="isDirect")
+    stopover_airports: Optional[str] = Field(default=None, alias="stopoverAirports")
 
     class Config:
         populate_by_name = True
@@ -56,6 +58,8 @@ class FlightDetail(FlightSummary):
     first_class_seats_reserved: Optional[int] = Field(default=None, alias="firstClassSeatsReserved")
     economy_price: Optional[float] = Field(default=None, alias="economyPrice")
     first_class_price: Optional[float] = Field(default=None, alias="firstClassPrice")
+    is_direct: bool = Field(alias="isDirect")
+    stopover_airports: Optional[str] = Field(default=None, alias="stopoverAirports")
 
     class Config:
         populate_by_name = True

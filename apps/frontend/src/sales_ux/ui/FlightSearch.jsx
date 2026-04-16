@@ -367,6 +367,11 @@ export default function FlightSearch() {
                           <span>Precio Económica: ${item.economyPrice}</span>
                           <span>Precio Primera Clase: ${item.firstClassPrice}</span>
                           <span>Estado: {item.status}</span>
+                          {item.isDirect ? (
+                            <span>Vuelo Directo</span>
+                          ) : (
+                            <span>Vuelo con Escala{item.stopoverAirports ? `: ${item.stopoverAirports.split(',').join(' → ')}` : ''}</span>
+                          )}
                         </>
                       ) : (
                         <>

@@ -25,15 +25,17 @@ export default function TicketCard({ ticket, locale, onCancelled }) {
     });
   };
 
+  const backendTicketId = ticket.ticketId || ticket.id;
+
   // Handle ticket cancellation
   const handleCancelTicket = async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const response = await apiCancelTicket(ticket.id);
+      const response = await apiCancelTicket(backendTicketId);
       if (response.success) {
         // Update local storage
-        cancelTicket(ticket.id);
+        cancelTicket(ticket.id || backendTicketId);
         setSuccess(true);
         setShowConfirm(false);
         if (onCancelled) {
@@ -50,16 +52,27 @@ export default function TicketCard({ ticket, locale, onCancelled }) {
   };
 
   // Handle PDF download
+  const formatDisplayError = (error) => {
+    if (!error) return 'Error descargando el PDF';
+    if (typeof error === 'string') return error;
+    if (typeof error.message === 'string') return error.message;
+    if (error.message) return JSON.stringify(error.message);
+    return JSON.stringify(error);
+  };
+
   const handleDownloadPDF = async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const response = await apiGeneratePDF(ticket.id);
-      // The response should be handled by the API to download the PDF
-      setSuccess(true);
-      setTimeout(() => setSuccess(false), 3000);
+      const response = await apiGeneratePDF(backendTicketId);
+      if (response.success) {
+        setSuccess(true);
+        setTimeout(() => setSuccess(false), 3000);
+      } else {
+        setError(formatDisplayError(response.errors?.[0] || response.message));
+      }
     } catch (err) {
-      setError(err.message);
+      setError(formatDisplayError(err || 'Error descargando el PDF'));
     } finally {
       setIsLoading(false);
     }

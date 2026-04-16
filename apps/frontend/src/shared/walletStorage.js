@@ -31,7 +31,13 @@ export function getWallet() {
 export function addTicketToWallet(ticket) {
   try {
     const wallet = getWallet();
-    ticket.id = `ticket-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    if (!ticket.id) {
+      if (ticket.ticketId) {
+        ticket.id = ticket.ticketId;
+      } else {
+        ticket.id = `ticket-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+      }
+    }
     wallet.push(ticket);
     localStorage.setItem(WALLET_KEY, JSON.stringify(wallet));
     return ticket.id;

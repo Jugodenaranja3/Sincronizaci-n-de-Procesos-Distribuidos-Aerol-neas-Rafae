@@ -95,6 +95,25 @@ class FlightService(BaseRepository):
             return None
         return edge.economy_base_cost, edge.first_class_base_cost
 
+    def _get_route_cost_from_path(self, path: List[str]) -> Optional[tuple[int, int]]:
+        if len(path) < 2:
+            return None
+
+        total_economy = 0
+        total_first_class = 0
+        for i in range(len(path) - 1):
+            stmt: Select[tuple[RouteEdge]] = select(RouteEdge).where(
+                RouteEdge.origin_airport_code == path[i],
+                RouteEdge.destination_airport_code == path[i + 1],
+            )
+            edge = self.session.scalars(stmt).first()
+            if edge is None:
+                return None
+            total_economy += edge.economy_base_cost
+            total_first_class += edge.first_class_base_cost
+
+        return total_economy, total_first_class
+
     def _find_one_stop_connection(self, origin: str, destination: str) -> Optional[tuple[str, int, int]]:
         origin = origin.strip().upper()
         destination = destination.strip().upper()
@@ -165,18 +184,37 @@ class FlightService(BaseRepository):
         if self._flight_exists(origin, destination, departure_date):
             return generated  # Return empty list, flight already exists
 
-        # Get direct route cost if available, otherwise use default prices
+        flight_code = f"AR-{origin}-{destination}-{departure_date.replace('-', '')}"
         direct_cost = self._get_direct_route_cost(origin, destination)
+        is_direct = direct_cost is not None
+        stopover_airports = None
+
         if direct_cost:
             economy_price, first_class_price = direct_cost
         else:
-            # Default prices for routes not in matrices
-            economy_price = 200
-            first_class_price = 500
+            route_result = RouteService(self.session).compute_optimal_routes(origin, destination)
+            route_cost = None
+            route_path: Optional[List[str]] = None
+            if route_result is not None:
+                path_cost, _path_time, _ = route_result
+                if path_cost and len(path_cost) > 2:
+                    route_path = path_cost
+                    route_cost = self._get_route_cost_from_path(route_path)
+
+            if route_cost:
+                economy_price, first_class_price = route_cost
+                via_segment = "-via-".join(route_path[1:-1]) if route_path and len(route_path) > 2 else "via"
+                flight_code = f"AR-{origin}-{via_segment}-{destination}-{departure_date.replace('-', '')}"
+                stopover_airports = ",".join(route_path[1:-1]) if route_path and len(route_path) > 2 else None
+                is_direct = False  # Override: this is not direct
+            else:
+                # Default prices for routes not in matrices or disconnected paths
+                economy_price = 200
+                first_class_price = 500
 
         flight = Flight(
             id=uuid4(),
-            flight_code=f"AR-{origin}-{destination}-{departure_date.replace('-', '')}",
+            flight_code=flight_code,
             origin_airport_code=origin,
             destination_airport_code=destination,
             scheduled_departure_utc_ms=departure_time,
@@ -194,6 +232,8 @@ class FlightService(BaseRepository):
             first_class_seats_reserved=0,
             economy_price=economy_price,
             first_class_price=first_class_price,
+            is_direct=is_direct,
+            stopover_airports=stopover_airports,
         )
         self.session.add(flight)
         self.session.flush()

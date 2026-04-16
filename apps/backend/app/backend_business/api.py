@@ -142,7 +142,7 @@ def api_ping() -> ResponseEnvelope[dict]:
 def search_flights(
     origin: str | None = Query(default=None, description="Código IATA de aeropuerto origen"),
     destination: str | None = Query(default=None, description="Código IATA de aeropuerto destino"),
-    departure_date: str | None = Query(default=None, description="Fecha de salida en formato YYYY-MM-DD"),
+    departure_date: str | None = Query(default=None, alias="departureDate", description="Fecha de salida en formato YYYY-MM-DD"),
     limit: int = Query(default=50, ge=1, le=200),
     session: Session | None = Depends(get_optional_db_session),
 ) -> ResponseEnvelope[list[FlightSummary]]:
@@ -168,6 +168,8 @@ def search_flights(
                 status=f.get("status", ""),
                 economyPrice=f.get("economyPrice"),
                 firstClassPrice=f.get("firstClassPrice"),
+                isDirect=f.get("isDirect", True),
+                stopoverAirports=f.get("stopoverAirports"),
             )
             for f in flights
         ]
@@ -185,6 +187,8 @@ def search_flights(
                 status=f.status,
                 economyPrice=f.economy_price,
                 firstClassPrice=f.first_class_price,
+                isDirect=f.is_direct,
+                stopoverAirports=f.stopover_airports,
             )
             for f in flights
         ]
@@ -219,6 +223,8 @@ def generate_flights(
             status=f.status,
             economyPrice=f.economy_price,
             firstClassPrice=f.first_class_price,
+            isDirect=f.is_direct,
+            stopoverAirports=f.stopover_airports,
         )
         for f in flights
     ]
@@ -310,8 +316,17 @@ def list_airports(
             errors=[ErrorItem(code="UNSUPPORTED_NODE", message="Airport list is available only from PostgreSQL nodes.")],
         )
 
+    route_airport_codes = session.scalars(
+        select(RouteEdge.origin_airport_code).union(select(RouteEdge.destination_airport_code))
+    ).all()
+
     airports = session.scalars(
-        select(Airport).where(Airport.is_active == True).order_by(Airport.code)
+        select(Airport)
+        .where(
+            Airport.is_active == True,
+            Airport.code.in_(route_airport_codes),
+        )
+        .order_by(Airport.code)
     ).all()
 
     items = [
@@ -2346,12 +2361,14 @@ def generate_ticket_pdf(
     Retorna el PDF como descarga con headers apropiados.
     """
     from io import BytesIO
-    from fastapi.responses import FileResponse
+    from fastapi.responses import StreamingResponse
+    from reportlab.graphics.shapes import Drawing
+    from reportlab.graphics.barcode.qr import QrCodeWidget
     from reportlab.lib.pagesizes import letter
     from reportlab.lib import colors
     from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib.units import inch
+    from reportlab.lib.units import inch, mm
     
     cfg = get_config()
 
@@ -2368,11 +2385,18 @@ def generate_ticket_pdf(
         
         ticket_number = ticket.get("ticketNumber", "N/A")
         passenger_name = passenger.get("fullName", "N/A") if passenger else "N/A"
+        passenger_email = passenger.get("email", "N/A") if passenger else "N/A"
+        passport_number = passenger.get("passportNumber", "N/A") if passenger else "N/A"
         flight_code = flight.get("flightCode", "N/A") if flight else "N/A"
         origin = flight.get("originAirportCode", "N/A") if flight else "N/A"
         destination = flight.get("destinationAirportCode", "N/A") if flight else "N/A"
+        scheduled_departure_ms = flight.get("scheduledDepartureDateTimeUtcMs") or flight.get("scheduledDepartureUtcMs") if flight else None
+        stopovers_raw = flight.get("stopoverAirports") if flight else None
+        is_direct_flight = flight.get("isDirect", True) if flight else True
         seat_number = seat.get("seatNumber", "N/A") if seat else "N/A"
         price = ticket.get("pricePaid", 0)
+        ticket_status = ticket.get("ticketStatus", "N/A")
+        issued_at_ms = ticket.get("issuedAtUtcMs")
     else:
         ticket: Ticket | None = session.get(Ticket, ticket_id)
         if not ticket:
@@ -2384,87 +2408,263 @@ def generate_ticket_pdf(
 
         ticket_number = ticket.ticket_number or "N/A"
         passenger_name = passenger.full_name if passenger else "N/A"
+        passenger_email = passenger.email if passenger else "N/A"
+        passport_number = passenger.passport_number if passenger else "N/A"
         flight_code = flight.flight_code if flight else "N/A"
         origin = flight.origin_airport_code if flight else "N/A"
         destination = flight.destination_airport_code if flight else "N/A"
+        scheduled_departure_ms = flight.scheduled_departure_utc_ms if flight else None
+        stopovers_raw = flight.stopover_airports if flight else None
+        is_direct_flight = flight.is_direct if flight else True
         seat_number = seat.seat_number if seat else "N/A"
         price = ticket.price_paid or 0
+        ticket_status = ticket.ticket_status
+        issued_at_ms = ticket.issued_at_utc_ms
+
+    from datetime import datetime, timezone
 
     # Create PDF
     pdf_buffer = BytesIO()
-    doc = SimpleDocTemplate(pdf_buffer, pagesize=letter)
+    doc = SimpleDocTemplate(pdf_buffer, pagesize=letter, rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=36)
     elements = []
-    
+
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         'CustomTitle',
         parent=styles['Heading1'],
-        fontSize=24,
-        textColor=colors.HexColor('#2C3E50'),
-        spaceAfter=30,
-        alignment=1,  # center
+        fontSize=26,
+        textColor=colors.HexColor('#1B2A47'),
+        leading=30,
+        spaceAfter=0,
+        alignment=0,
     )
-    
-    # Header
-    title = Paragraph("✈️ AEROLÍNEAS RAFAEL PABÓN", title_style)
-    elements.append(title)
-    elements.append(Spacer(1, 0.2 * inch))
-    
-    # Ticket Number
-    ticket_style = ParagraphStyle(
-        'TicketNum',
+    sub_label_style = ParagraphStyle(
+        'SubLabel',
         parent=styles['Normal'],
-        fontSize=14,
-        textColor=colors.HexColor('#34495E'),
-        alignment=1,
+        fontSize=9,
+        textColor=colors.HexColor('#7F8C8D'),
+        spaceAfter=2,
+        leading=12,
     )
-    elements.append(Paragraph(f"<b>Número de Boleto:</b> {ticket_number}", ticket_style))
-    elements.append(Spacer(1, 0.15 * inch))
-    
-    # Passenger Info Table
-    passenger_data = [
-        ['<b>Pasajero</b>', passenger_name],
-        ['<b>Estado</b>', ticket.ticket_status if not cfg.node_id == "NODE_3" else ticket.get("ticketStatus", "N/A")],
+    normal_value_style = ParagraphStyle(
+        'NormalValue',
+        parent=styles['Normal'],
+        fontSize=11,
+        textColor=colors.HexColor('#0F1723'),
+        leading=14,
+    )
+    bold_value_style = ParagraphStyle(
+        'BoldValue',
+        parent=styles['Normal'],
+        fontSize=12,
+        textColor=colors.HexColor('#0F1723'),
+        leading=14,
+        spaceAfter=4,
+        fontName='Helvetica-Bold',
+    )
+    section_title_style = ParagraphStyle(
+        'SectionTitle',
+        parent=styles['Normal'],
+        fontSize=12,
+        textColor=colors.HexColor('#1B2A47'),
+        leading=14,
+        spaceAfter=8,
+        fontName='Helvetica-Bold',
+    )
+    label_style = ParagraphStyle(
+        'Label',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=colors.HexColor('#34495E'),
+        leading=12,
+    )
+    value_style = ParagraphStyle(
+        'Value',
+        parent=styles['Normal'],
+        fontSize=11,
+        textColor=colors.HexColor('#1B2A47'),
+        leading=14,
+    )
+    small_style = ParagraphStyle(
+        'Small',
+        parent=styles['Normal'],
+        fontSize=9,
+        textColor=colors.HexColor('#7F8C8D'),
+        leading=11,
+    )
+    badge_style = ParagraphStyle(
+        'Badge',
+        parent=styles['Normal'],
+        fontSize=9,
+        textColor=colors.white,
+        alignment=1,
+        leading=12,
+        fontName='Helvetica-Bold',
+    )
+
+    departure_text = 'N/A'
+    if scheduled_departure_ms is not None:
+        departure_dt = datetime.fromtimestamp(scheduled_departure_ms / 1000.0, tz=timezone.utc)
+        departure_text = departure_dt.strftime('%d %b %Y, %H:%M UTC')
+    elif issued_at_ms is not None:
+        departure_text = datetime.fromtimestamp(issued_at_ms / 1000.0, tz=timezone.utc).strftime('%d %b %Y, %H:%M UTC')
+
+    stopovers = None
+    is_direct = True
+    if stopovers_raw:
+        is_direct = bool(is_direct_flight)
+        stopovers = stopovers_raw if isinstance(stopovers_raw, str) else ', '.join(stopovers_raw)
+
+    header_style = ParagraphStyle(
+        'Header',
+        parent=styles['Heading1'],
+        fontSize=24,
+        textColor=colors.HexColor('#1B2A47'),
+        leading=28,
+        spaceAfter=0,
+        alignment=0,
+        fontName='Helvetica-Bold',
+    )
+    ticket_number_style = ParagraphStyle(
+        'TicketNumber',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=colors.HexColor('#34495E'),
+        alignment=2,
+        leading=12,
+        fontName='Helvetica-Bold',
+    )
+    left_label_style = ParagraphStyle(
+        'LeftLabel',
+        parent=styles['Normal'],
+        fontSize=12,
+        textColor=colors.white,
+        leading=15,
+        fontName='Helvetica-Bold',
+    )
+    right_value_style = ParagraphStyle(
+        'RightValue',
+        parent=styles['Normal'],
+        fontSize=12,
+        textColor=colors.HexColor('#1B2A47'),
+        leading=16,
+    )
+    right_value_bold_style = ParagraphStyle(
+        'RightValueBold',
+        parent=styles['Normal'],
+        fontSize=12,
+        textColor=colors.HexColor('#1B2A47'),
+        leading=16,
+        fontName='Helvetica-Bold',
+    )
+
+    header_data = [
+        [
+            Paragraph('✈️ AEROLÍNEAS<br/>RAFAEL PABÓN', header_style),
+            Paragraph(
+                '<para alignment=right>'
+                '<font size=9 color="#34495E"><b>NÚMERO DE BOLETO:</b></font><br/>'
+                f'<font size=14 color="#3498DB">{ticket_number}</font>'
+                '</para>',
+                ticket_number_style,
+            ),
+        ],
     ]
-    
-    passenger_table = Table(passenger_data, colWidths=[2*inch, 3.5*inch])
+    header_table = Table(header_data, colWidths=[4.5 * inch, 1.8 * inch])
+    header_table.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+    ]))
+    elements.append(header_table)
+    elements.append(Spacer(1, 0.08 * inch))
+
+    separator = Table([['✂', '']], colWidths=[4.5 * inch, 1.8 * inch])
+    separator.setStyle(TableStyle([
+        ('LINEABOVE', (0, 0), (-1, -1), 1.5, colors.HexColor('#3498DB')),
+        ('TEXTCOLOR', (0, 0), (0, 0), colors.HexColor('#3498DB')),
+        ('ALIGN', (0, 0), (0, 0), 'LEFT'),
+    ]))
+    elements.append(separator)
+    elements.append(Spacer(1, 0.16 * inch))
+
+    passenger_rows = [
+        [Paragraph('<b>Pasajero</b>', left_label_style), Paragraph(passenger_name, right_value_style)],
+        [Paragraph('<b>Estado</b>', left_label_style), Paragraph(ticket_status, right_value_style)],
+    ]
+    passenger_table = Table(passenger_rows, colWidths=[1.8 * inch, 4.5 * inch])
     passenger_table.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#3498DB')),
-        ('TEXTCOLOR', (0, 0), (0, -1), colors.whitesmoke),
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
-        ('FONTSIZE', (0, 0), (-1, -1), 11),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
-        ('TOPPADDING', (0, 0), (-1, -1), 12),
-        ('GRID', (0, 0), (-1, -1), 1, colors.black),
+        ('TEXTCOLOR', (0, 0), (0, -1), colors.white),
+        ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#2C3E50')),
+        ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#2C3E50')),
+        ('LEFTPADDING', (0, 0), (-1, -1), 10),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 10),
+        ('TOPPADDING', (0, 0), (-1, -1), 10),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
     ]))
     elements.append(passenger_table)
-    elements.append(Spacer(1, 0.2 * inch))
-    
-    # Flight Info
-    flight_data = [
-        ['<b>Vuelo</b>', flight_code],
-        ['<b>Origen</b>', origin],
-        ['<b>Destino</b>', destination],
-        ['<b>Asiento</b>', seat_number],
-        ['<b>Tarifa</b>', f"${price}"],
+    elements.append(Spacer(1, 0.12 * inch))
+
+    flight_rows = [
+        [Paragraph('<b>Vuelo</b>', left_label_style), Paragraph(flight_code or 'N/A', right_value_style)],
+        [Paragraph('<b>Origen</b>', left_label_style), Paragraph(origin, right_value_style)],
+        [Paragraph('<b>Destino</b>', left_label_style), Paragraph(destination, right_value_style)],
+        [Paragraph('<b>Asiento</b>', left_label_style), Paragraph(seat_number or 'N/A', right_value_style)],
+        [Paragraph('<b>Tarifa</b>', left_label_style), Paragraph(f'${price}', right_value_style)],
     ]
-    
-    flight_table = Table(flight_data, colWidths=[2*inch, 3.5*inch])
+    flight_table = Table(flight_rows, colWidths=[1.8 * inch, 4.5 * inch])
     flight_table.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#2ECC71')),
-        ('TEXTCOLOR', (0, 0), (0, -1), colors.whitesmoke),
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
-        ('FONTSIZE', (0, 0), (-1, -1), 11),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
-        ('TOPPADDING', (0, 0), (-1, -1), 12),
-        ('GRID', (0, 0), (-1, -1), 1, colors.black),
+        ('TEXTCOLOR', (0, 0), (0, -1), colors.white),
+        ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#2C3E50')),
+        ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#2C3E50')),
+        ('LEFTPADDING', (0, 0), (-1, -1), 10),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 10),
+        ('TOPPADDING', (0, 0), (-1, -1), 10),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
     ]))
     elements.append(flight_table)
-    elements.append(Spacer(1, 0.3 * inch))
-    
-    # Footer
+    elements.append(Spacer(1, 0.16 * inch))
+
+    bottom_rows = [
+        [Paragraph('<b>Emitido el</b>', left_label_style), Paragraph(departure_text, right_value_style)],
+    ]
+    bottom_table = Table(bottom_rows, colWidths=[1.8 * inch, 4.5 * inch])
+    bottom_table.setStyle(TableStyle([
+        ('LEFTPADDING', (0, 0), (-1, -1), 10),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 10),
+        ('TOPPADDING', (0, 0), (-1, -1), 8),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+        ('LINEABOVE', (0, 0), (-1, -1), 0.5, colors.HexColor('#D8E3EC')),
+    ]))
+    elements.append(bottom_table)
+    elements.append(Spacer(1, 0.26 * inch))
+
+    qr_value = f"ARP-TICKET:{ticket_number}|{ticket_id}"
+    qr_code = QrCodeWidget(qr_value)
+    qr_code.barWidth = 1.7 * mm
+    qr_code.barHeight = 1.7 * mm
+    qr_drawing = Drawing(1.7 * inch, 1.7 * inch)
+    qr_drawing.add(qr_code)
+
+    qr_table = Table([
+        [Paragraph('<b>QR para Wallet</b>', right_value_bold_style), qr_drawing],
+        [Paragraph('Escanea este código para abrir el boleto en tu wallet o sistema de embarque.', small_style), ''],
+    ], colWidths=[4.5 * inch, 1.8 * inch])
+    qr_table.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 8),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+        ('TOPPADDING', (0, 0), (-1, -1), 8),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+        ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor('#D9E2EC')),
+    ]))
+    elements.append(qr_table)
+    elements.append(Spacer(1, 0.2 * inch))
+
     footer_style = ParagraphStyle(
         'Footer',
         parent=styles['Normal'],
@@ -2472,16 +2672,15 @@ def generate_ticket_pdf(
         textColor=colors.HexColor('#7F8C8D'),
         alignment=1,
     )
-    elements.append(Paragraph("Gracias por viajar con nosotros", footer_style))
-    
+    elements.append(Paragraph('Gracias por viajar con nosotros', footer_style))
+
     # Build PDF
     doc.build(elements)
     pdf_buffer.seek(0)
-    
-    return FileResponse(
+
+    return StreamingResponse(
         pdf_buffer,
         media_type="application/pdf",
-        filename=f"ticket_{ticket_number}.pdf",
         headers={"Content-Disposition": f"attachment; filename=ticket_{ticket_number}.pdf"}
     )
 #heriberto vargas

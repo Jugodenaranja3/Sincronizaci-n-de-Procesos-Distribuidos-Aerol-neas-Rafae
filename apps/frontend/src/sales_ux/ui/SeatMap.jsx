@@ -85,24 +85,15 @@ export default function SeatMap({ flightId, onBack, selectedCountry }) {
           const ticketResponse = await apiGetTicketReceipt(ticketId);
           if (ticketResponse.success) {
             const ticketData = ticketResponse.data;
-            setPurchasedTicket(ticketData);
+            setPurchasedTicket({
+              ...ticketData,
+              id: ticketData.ticketId,
+            });
             
             // Add to wallet
             addTicketToWallet({
+              ...ticketData,
               id: ticketData.ticketId,
-              ticketNumber: ticketData.ticketNumber,
-              ticketStatus: ticketData.ticketStatus,
-              fullName: ticketData.fullName,
-              email: ticketData.email,
-              passportNumber: ticketData.passportNumber,
-              flightCode: ticketData.flightCode,
-              originAirportCode: ticketData.originAirportCode,
-              destinationAirportCode: ticketData.destinationAirportCode,
-              scheduledDepartureUtcMs: ticketData.scheduledDepartureUtcMs,
-              seatNumber: ticketData.seatNumber,
-              seatClass: ticketData.seatClass,
-              pricePaid: ticketData.pricePaid,
-              issuedAtUtcMs: ticketData.issuedAtUtcMs,
             });
             
             setShowTicketModal(true);

@@ -127,27 +127,81 @@ export async function apiCancelTicket(ticketId) {
   }
 }
 
+const formatErrorMessage = (value) => {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+};
+
 export async function apiGeneratePDF(ticketId) {
+  if (!ticketId) {
+    return { success: false, errors: [{ message: 'Ticket UUID no definido para descargar PDF' }] };
+  }
   try {
-    const response = await client.get(`/tickets/${ticketId}/pdf`, {
-      responseType: 'blob'
-    });
-    
-    // Create a blob URL and trigger download
-    const blob = new Blob([response.data], { type: 'application/pdf' });
-    const url = window.URL.createObjectURL(blob);
+    const baseUrl = client.defaults.baseURL || defaultBaseUrl;
+    const url = `${baseUrl}/tickets/${encodeURIComponent(ticketId)}/pdf`;
+    const response = await fetch(url, { method: 'GET' });
+
+    if (!response.ok) {
+      const text = await response.text();
+      let message = `HTTP error ${response.status}`;
+      try {
+        const payload = JSON.parse(text);
+        message = formatErrorMessage(payload.detail || payload.message || message);
+      } catch {
+        if (text) {
+          message = formatErrorMessage(text);
+        }
+      }
+      console.error('PDF request failed:', response.status, message);
+      return { success: false, errors: [{ message: `Error al generar PDF: ${message}` }] };
+    }
+
+    const contentType = response.headers.get('Content-Type') || '';
+    if (!contentType.includes('pdf')) {
+      const text = await response.text();
+      const message = text ? formatErrorMessage(text) : 'El servidor no devolvió un PDF válido';
+      console.error('Unexpected PDF content type:', contentType, message);
+      return { success: false, errors: [{ message: `Error al generar PDF: ${message}` }] };
+    }
+
+    const blob = await response.blob();
+    const fileUrl = window.URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = url;
-    link.download = `ticket_${ticketId}.pdf`;
+    link.href = fileUrl;
+    link.style.display = 'none';
+
+    const contentDisposition = response.headers.get('Content-Disposition');
+    let filename = `ticket_${ticketId}.pdf`;
+    if (contentDisposition) {
+      const filenameMatch = contentDisposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+      if (filenameMatch && filenameMatch[1]) {
+        filename = filenameMatch[1].replace(/['"]/g, '');
+      }
+    }
+
+    link.download = filename;
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
-    window.URL.revokeObjectURL(url);
-    
-    return { success: true, message: "PDF descargado" };
+    setTimeout(() => {
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(fileUrl);
+    }, 1000);
+
+    return { success: true, message: 'PDF descargado exitosamente' };
   } catch (error) {
-    console.error("PDF generation error:", error);
-    return { success: false, errors: [{ message: "Error al generar PDF" }] };
+    console.error('PDF generation error:', error);
+    return {
+      success: false,
+      errors: [{ message: error?.message || 'Error al generar PDF' }],
+    };
   }
 }
 

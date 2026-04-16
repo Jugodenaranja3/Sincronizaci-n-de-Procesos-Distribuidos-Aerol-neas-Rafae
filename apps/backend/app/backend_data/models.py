@@ -193,6 +193,10 @@ class Flight(Base):
     economy_price: Mapped[float | None] = mapped_column(Integer, nullable=True)
     first_class_price: Mapped[float | None] = mapped_column(Integer, nullable=True)
 
+    # Route information
+    is_direct: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    stopover_airports: Mapped[str | None] = mapped_column(String(256), nullable=True)  # JSON array of airport codes
+
     aircraft: Mapped["Aircraft | None"] = relationship(back_populates="flights")
     seats: Mapped[list["Seat"]] = relationship(back_populates="flight", cascade="all, delete-orphan")
     status_history: Mapped[list["FlightStatusHistory"]] = relationship(
